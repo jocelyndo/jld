@@ -5,6 +5,10 @@
   "license": "UNLICENSED",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
+    "context": "node scripts/export-context.mjs full",
+    "context:watch": "node scripts/export-context.mjs full --watch",
+    "context:menu": "node scripts/export-context.mjs",
+
     "dev": "pnpm --filter @jld/web dev",
     "build": "pnpm --filter @jld/web build",
     "typecheck": "tsc -p tsconfig.pure.json && tsc -p apps/web/tsconfig.json",
