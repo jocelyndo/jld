@@ -1,0 +1,25 @@
+{
+  "name": "@jld/web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node ../../scripts/assets.mjs && vite --host",
+    "build": "node ../../scripts/assets.mjs && vite build"
+  },
+  "dependencies": {
+    "@jld/geo-kernel": "workspace:*",
+    "@jld/gesture-engine": "workspace:*",
+    "@jld/game-rules": "workspace:*",
+    "@mediapipe/tasks-vision": "^0.10.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "three": "^0.180.0",
+    "katex": "^0.16.0"
+  },
+  "devDependencies": {
+    "vite": "^7.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/three": "^0.180.0"
+  }
+}

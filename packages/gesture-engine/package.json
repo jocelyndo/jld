@@ -1,0 +1,9 @@
+{
+ "name": "@jld/gesture-engine",
+ "private": true,
+ "type": "module",
+ "exports": "./src/index.ts",
+ "dependencies": {
+  "@jld/geo-kernel": "workspace:*"
+ }
+}
