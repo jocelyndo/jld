@@ -8,3 +8,8 @@ apps/web/public/wasm
 apps/web/public/models
 
 AI_CONTEXT*.txt
+
+# Internal agent drafts (do not publish)
+.clineignore
+.clinerules
+docs/handoff/

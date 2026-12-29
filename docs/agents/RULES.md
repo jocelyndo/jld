@@ -1,0 +1,11 @@
+# JLD Shared Agent Rules
+- Báo cáo bằng tiếng Việt ngắn gọn, đi thẳng vào kỹ thuật (tên tệp, dòng code, lệnh kiểm chứng).
+- `packages/*` (`gesture-engine`, `geo-kernel`) là TypeScript thuần (`tsconfig.pure.json`): CẤM import `react`, `three`, `@mediapipe/*`, `apps/*`, và CẤM `window`, `document`, `Date.now()` (truyền thời gian qua `timestampMs`).
+- Cập nhật transform 3D / nội suy chạy trong `requestAnimationFrame`, không đẩy vào React state mỗi frame; hạn chế tạo object rác trong vòng lặp nóng.
+- Dòng 1 mọi tệp `.ts`/`.tsx` bắt đầu chính xác bằng: `// © 2026 JLD. Bảo lưu mọi quyền.` (không khoảng trắng đầu dòng, không UTF-8 BOM).
+- TypeScript strict: tránh `any`, không để `// TODO`, không tự cài thêm package, không sửa `.env*` hoặc `LICENSE` khi chưa được duyệt.
+- Không đọc `node_modules/`, `dist/`, `public/`, `pnpm-lock.yaml`, `AI_CONTEXT*.txt`.
+- Terminal là Windows PowerShell 5.1: dùng `;` thay cho `&&` khi nối lệnh.
+- Cổng nghiệm thu bắt buộc sau khi sửa code: `pnpm check:all` đạt exit code 0.
+- Mọi thay đổi kiến trúc lớn phải cập nhật hoặc thêm ADR tương ứng trong `docs/decisions/`.
+- Cuối mỗi task, đề xuất sẵn 1 dòng commit message theo Conventional Commits (`feat(...)`, `fix(...)`, `perf(...)`, `chore(...)`, `docs(...)`).
