@@ -164,4 +164,139 @@ describe('T1-G ưu tiên cứng 2 tay chụm zoom (🟢 P1) > 1 tay', () => {
     expect(q.z).toBeCloseTo(Math.SQRT1_2, 9);
     expect(q.w).toBeCloseTo(Math.SQRT1_2, 9);
   });
+
+  it('2 tay chụm bị đảo nhãn Left/Right giữa chừng vẫn giữ quaternion liên tục không lật 180°', () => {
+    const frames: HandFrame[] = Array.from({ length: 10 }, (_, i) => {
+      const spread = 0.12 + i * 0.01;
+      const flipped = i >= 5;
+      return makeFrame(
+        i * 40,
+        [
+          {
+            pose: 'pinch',
+            x: 0.5 - spread,
+            y: 0.5,
+            handedness: flipped ? 'Right' : 'Left',
+          },
+          {
+            pose: 'pinch',
+            x: 0.5 + spread,
+            y: 0.5,
+            handedness: flipped ? 'Left' : 'Right',
+          },
+        ],
+        { targets: MULTI_TARGETS, activeObjectId: 'sphere-3' },
+      );
+    });
+    const out = replay(start(), frames);
+    const transforms = out.commands.filter((c) => c.kind === 'transform');
+    expect(transforms.length).toBeGreaterThan(4);
+    expect(transforms.every((t) => Math.abs(t.rotation.w) > 0.95)).toBe(true);
+  });
+});
+
+describe('T1-G khắc phục đẳng hướng xoay, mục tiêu hover, thả yên không văng và chặn trượt fist→pinch', () => {
+  const withAspect = (frames: readonly HandFrame[], aspectRatio: number): HandFrame[] =>
+    frames.map((frame) => ({
+      ...frame,
+      aspectRatio,
+      hands: frame.hands.map((hand) => ({
+        ...hand,
+        landmarks: hand.landmarks.map((pt) => ({
+          x: pt.x,
+          y: 0.5 + (pt.y - 0.5) * aspectRatio,
+          z: pt.z,
+        })),
+      })),
+    }));
+
+  it('xoay nắm đấm trên màn hình 16:9 tạo biên độ ngang/dọc đẳng hướng khi cùng quãng đường vật lý', () => {
+    const aspect = 16 / 9;
+    const horizRun = replay(
+      start(),
+      withAspect(
+        seq(0, 8, (i) => [{ pose: 'fist', x: 0.35 + i * 0.02, y: 0.5 }], {
+          targets: MULTI_TARGETS,
+          activeObjectId: 'cube-2',
+        }),
+        aspect,
+      ),
+    );
+    const vertRun = replay(
+      start(),
+      withAspect(
+        seq(0, 8, (i) => [{ pose: 'fist', x: 0.5, y: 0.35 + i * 0.02 }], {
+          targets: MULTI_TARGETS,
+          activeObjectId: 'cube-2',
+        }),
+        aspect,
+      ),
+    );
+
+    const sumDx = horizRun.commands
+      .filter((c) => c.kind === 'rotate')
+      .reduce((acc, c) => acc + Math.abs(c.dx), 0);
+    const sumDy = vertRun.commands
+      .filter((c) => c.kind === 'rotate')
+      .reduce((acc, c) => acc + Math.abs(c.dy), 0);
+
+    expect(sumDx).toBeGreaterThan(0.1);
+    expect(Math.abs(sumDx - sumDy) / sumDx).toBeLessThan(0.05);
+  });
+
+  it('rà 1 ngón vào cube-2 rồi nắm đấm sẽ xoay đúng cube-2 và không phát brake/grab thừa', () => {
+    const out = replay(start(), [
+      ...seq(0, 5, () => [{ pose: 'point', x: 0.6, y: 0.62 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'pyramid-1',
+      }),
+      ...seq(200, 6, (i) => [{ pose: 'fist', x: 0.55 + i * 0.025, y: 0.5 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'pyramid-1',
+      }),
+    ]);
+
+    const rotates = out.commands.filter((c) => c.kind === 'rotate');
+    expect(rotates.length).toBeGreaterThan(0);
+    expect(rotates.every((r) => r.id === 'cube-2')).toBe(true);
+    expect(kinds(out.commands)).not.toContain('brake');
+    expect(kinds(out.commands)).not.toContain('grab');
+  });
+
+  it('đang xoay nắm đấm mà chớp sang pinch lúc thả vẫn phát spin và không nhảy vào pinch_move', () => {
+    const out = replay(start(), [
+      ...seq(0, 7, (i) => [{ pose: 'fist', x: 0.3 + i * 0.035, y: 0.5 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'cube-2',
+      }),
+      ...seq(280, 4, (i) => [{ pose: 'pinch', x: 0.52 + i * 0.02, y: 0.5 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'cube-2',
+      }),
+    ]);
+
+    expect(out.commands.some((c) => c.kind === 'spin')).toBe(true);
+    expect(kinds(out.commands)).not.toContain('move');
+    expect(kinds(out.commands)).not.toContain('grab');
+  });
+
+  it('kéo pinch tới vị trí mới rồi giữ yên >= 200ms mới mở tay sẽ đặt êm, không phát flick', () => {
+    const out = replay(start(), [
+      ...seq(0, 6, (i) => [{ pose: 'pinch', x: 0.25 + i * 0.04, y: 0.5 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'pyramid-1',
+      }),
+      ...seq(240, 6, () => [{ pose: 'pinch', x: 0.45, y: 0.5 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'pyramid-1',
+      }),
+      ...seq(480, 4, () => [{ pose: 'open', x: 0.45, y: 0.5 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'pyramid-1',
+      }),
+    ]);
+
+    expect(out.commands.some((c) => c.kind === 'release')).toBe(true);
+    expect(out.commands.some((c) => c.kind === 'flick')).toBe(false);
+  });
 });

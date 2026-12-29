@@ -8,8 +8,24 @@ import {
   LOST_HAND_GRACE_MS,
   oneEuro,
   step,
+  type HandFrame,
 } from '../../packages/gesture-engine/src/index';
-import { makeFrame, replay } from './fixtures';
+import { makeFrame, makeHandLandmarks, replay, type SyntheticPose } from './fixtures';
+
+function projectByAspect(frame: HandFrame, aspectRatio: number): HandFrame {
+  return {
+    ...frame,
+    aspectRatio,
+    hands: frame.hands.map((hand) => ({
+      ...hand,
+      landmarks: hand.landmarks.map((pt) => ({
+        x: pt.x,
+        y: 0.5 + (pt.y - 0.5) * aspectRatio,
+        z: pt.z,
+      })),
+    })),
+  };
+}
 
 describe('T1-G bộ lọc oneEuro', () => {
   it('xử lý an toàn dt <= 0, NaN/Infinity và đặt lại sau khoảng mất dấu', () => {
@@ -37,6 +53,39 @@ describe('T1-G phân biệt 100% 5 dáng tay chuẩn hóa theo cỡ bàn tay', (
     expect(classifyPose(makeFrame(0, [{ pose: 'open_tilted' }]))).toBe('open');
     expect(classifyPose(makeFrame(0, [{ pose: 'none' }]))).toBe('none');
     expect(classifyPose(makeFrame(0, []))).toBe('none');
+  });
+
+  it('nhận đúng 5 dáng tay trên khung hình không vuông (16:9 và 9:16) khi có aspectRatio', () => {
+    const poses: readonly (readonly [SyntheticPose, string])[] = [
+      ['point', 'point'],
+      ['pinch', 'pinch'],
+      ['pinch_curled', 'pinch'],
+      ['fist', 'fist'],
+      ['fist_occluded', 'fist'],
+      ['open', 'open'],
+    ];
+    for (const aspect of [16 / 9, 9 / 16]) {
+      for (const [pose, expected] of poses) {
+        const projected = projectByAspect(makeFrame(0, [{ pose, scale: 0.12 }]), aspect);
+        expect(classifyPose(projected)).toBe(expected);
+      }
+    }
+  });
+
+  it('nắm đấm hơi nới lỏng (ngón cái sát ngón trỏ đang gập) không bị nhận nhầm thành pinch', () => {
+    const looseningFist = [...makeHandLandmarks('fist', 0.5, 0.5, 0.12)];
+    // Nới 2 ngón nhẫn + út để isFist = false nhưng ngón trỏ vẫn gập sát ngón cái
+    looseningFist[14] = { x: 0.5 + 0.32 * 0.12, y: 0.5 - 0.45 * 0.12, z: 0 };
+    looseningFist[15] = { x: 0.5 + 0.34 * 0.12, y: 0.5 - 0.75 * 0.12, z: 0 };
+    looseningFist[16] = { x: 0.5 + 0.36 * 0.12, y: 0.5 - 1.05 * 0.12, z: 0 };
+    looseningFist[18] = { x: 0.5 + 0.62 * 0.12, y: 0.5 - 0.3 * 0.12, z: 0 };
+    looseningFist[19] = { x: 0.5 + 0.66 * 0.12, y: 0.5 - 0.55 * 0.12, z: 0 };
+    looseningFist[20] = { x: 0.5 + 0.7 * 0.12, y: 0.5 - 0.8 * 0.12, z: 0 };
+    const pose = classifyPose({
+      timestampMs: 0,
+      hands: [{ handedness: 'Right', landmarks: looseningFist }],
+    });
+    expect(pose).not.toBe('pinch');
   });
 });
 

@@ -66,7 +66,7 @@ const PROXIMITY_RADIUS = 0.32;
 
 const SLIDE_DAMPING = 2.4;
 const SLIDE_STOP_EPSILON = 0.02;
-const FLICK_VELOCITY_GAIN = 5.8;
+const FLICK_WORLD_GAIN = 1.05;
 const MAX_SLIDE_SPEED = 11.5;
 const BOUNDARY_BOUNCE = 0.45;
 const BOUNDARY_MARGIN = 0.62;
@@ -901,7 +901,11 @@ export function createHoloScene(
             entity.hasGrabAnchor = false;
             entity.contactOrb.visible = false;
             entity.velocity
-              .set(cmd.vx * FLICK_VELOCITY_GAIN, -cmd.vy * FLICK_VELOCITY_GAIN, 0)
+              .set(
+                cmd.vx * (halfW * 2) * FLICK_WORLD_GAIN,
+                -cmd.vy * (halfH * 2) * FLICK_WORLD_GAIN,
+                0,
+              )
               .clampLength(0, MAX_SLIDE_SPEED);
           }
           return;
@@ -952,10 +956,12 @@ export function createHoloScene(
         }
         case 'brake': {
           for (const e of entities) {
-            e.velocity.set(0, 0, 0);
-            e.angularVelocity.set(0, 0);
-            e.targetPosition.copy(e.position);
-            e.targetQuaternion.copy(e.quaternion);
+            if (!cmd.id || e.id === cmd.id) {
+              e.velocity.set(0, 0, 0);
+              e.angularVelocity.set(0, 0);
+              e.targetPosition.copy(e.position);
+              e.targetQuaternion.copy(e.quaternion);
+            }
           }
           return;
         }

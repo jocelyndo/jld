@@ -51,6 +51,7 @@ export interface HandFrame {
     readonly landmarks: readonly Vec3[];
     readonly handedness: 'Left' | 'Right';
   }[];
+  readonly aspectRatio?: number;
   readonly targets?: readonly SceneTarget[];
   readonly activeObjectId?: ObjectId | null;
   readonly actionLock?: ActionLock;

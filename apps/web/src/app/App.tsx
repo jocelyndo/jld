@@ -2,7 +2,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   createGestureState,
-  measureHand,
   step,
   type ActionLock,
   type Command,
@@ -520,6 +519,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     let lastProcessedSeq = -1;
     let lastVideoTime = -1;
     let lastDetectTimestamp = -1;
+    let lastProcessedTimestamp = -1;
     let detectCount = 0;
     let lastDetectMs = 0;
     let lastDelegate = 'Đang khởi tạo…';
@@ -622,6 +622,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         stageH,
       );
 
+      const zScale = cover.drawWidth / stageW;
+      const aspectRatio = stageW / stageH;
       const viewportHands = rawLandmarks.map((hand, idx) => {
         const rawHanded = rawHandednesses[idx] ?? 'Right';
         const handedness: 'Left' | 'Right' = rawHanded === 'Left' ? 'Right' : 'Left';
@@ -632,7 +634,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             return {
               x: (cover.offsetX + mirroredX * cover.drawWidth) / stageW,
               y: (cover.offsetY + pt.y * cover.drawHeight) / stageH,
-              z: pt.z,
+              z: pt.z * zScale,
             };
           }),
         };
@@ -644,9 +646,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       const activeObjectId = snapshot?.activeId ?? null;
       const lock = actionLockRef.current;
 
+      const safeStepMs =
+        nowMs > lastProcessedTimestamp ? nowMs : lastProcessedTimestamp + 0.01;
+      lastProcessedTimestamp = safeStepMs;
+
       const frame: HandFrame = {
-        timestampMs: nowMs,
+        timestampMs: safeStepMs,
         hands: viewportHands,
+        aspectRatio,
         targets,
         activeObjectId,
         actionLock: lock,
@@ -671,12 +678,15 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           : null;
       currentScene?.setPointerHint(pointerPt);
 
+      const tracks = gestureState.internal?.tracks;
+      const primaryKey = gestureState.internal?.primaryHandedness ?? null;
       const drawnHands: DrawnHand[] = viewportHands.map((h) => {
-        const confirmedPose = gestureState.internal?.tracks[h.handedness]?.confirmed ?? 'none';
-        const measured = measureHand(h, confirmedPose);
+        const directPose = tracks?.[h.handedness]?.confirmed;
+        const fallbackPose =
+          viewportHands.length === 1 && primaryKey ? tracks?.[primaryKey]?.confirmed : undefined;
         return {
           landmarks: h.landmarks,
-          pose: measured?.pose ?? confirmedPose,
+          pose: directPose ?? fallbackPose ?? 'none',
         };
       });
 
@@ -689,7 +699,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           prev: overlayRef.current.motion.curr,
           curr: drawnHands,
           prevMs: overlayRef.current.motion.currMs,
-          currMs: nowMs,
+          currMs: performance.now(),
         },
         pointer: pointerPt,
         gestureKind,
@@ -953,7 +963,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       if (dead) {
         return;
       }
-      drawHoloOverlay(now);
 
       if (now - lastHudTick >= HUD_REFRESH_MS) {
         const elapsedSec = (now - lastHudTick) / 1000;
@@ -970,84 +979,90 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       }
 
       const video = videoRef.current;
-      if (
-        busy ||
-        !video ||
-        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
-        video.videoWidth === 0 ||
-        video.videoHeight === 0
-      ) {
-        return;
+      const canProcessVideo =
+        !busy &&
+        video !== null &&
+        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0;
+
+      let hasNewVideoFrame = false;
+      if (canProcessVideo && video) {
+        if (typeof video.requestVideoFrameCallback === 'function') {
+          if (videoFrameSeq !== lastProcessedSeq) {
+            lastProcessedSeq = videoFrameSeq;
+            hasNewVideoFrame = true;
+          }
+        } else if (video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          hasNewVideoFrame = true;
+        }
       }
 
-      if (typeof video.requestVideoFrameCallback === 'function') {
-        if (videoFrameSeq === lastProcessedSeq) {
-          return;
-        }
-        lastProcessedSeq = videoFrameSeq;
-      } else {
-        if (video.currentTime === lastVideoTime) {
-          return;
-        }
-        lastVideoTime = video.currentTime;
-      }
+      if (hasNewVideoFrame && video) {
+        const scaled = computeScaledSize(video.videoWidth, video.videoHeight, INPUT_SIZE_FAST_PX);
 
-      const scaled = computeScaledSize(video.videoWidth, video.videoHeight, INPUT_SIZE_FAST_PX);
-
-      if (mainHandle) {
-        const surface = ensureScaleCanvas(scaled.width, scaled.height);
-        const source: HTMLCanvasElement | HTMLVideoElement = surface ? surface.canvas : video;
-        if (surface) {
-          surface.ctx.drawImage(video, 0, 0, scaled.width, scaled.height);
-        }
-        try {
-          const safeTs = now > lastDetectTimestamp ? now : lastDetectTimestamp + 1;
-          lastDetectTimestamp = safeTs;
-          const t0 = performance.now();
-          const detection = mainHandle.model.detectForVideo(source, safeTs);
-          const ms = performance.now() - t0;
-          const landmarks: readonly (readonly WorkerPoint3D[])[] = detection.landmarks.map((hand) =>
-            hand.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
-          );
-          const handednesses: readonly ('Left' | 'Right')[] = detection.landmarks.map((_, idx) => {
-            const cat = detection.handednesses[idx]?.[0]?.categoryName;
-            return cat === 'Left' ? 'Left' : 'Right';
-          });
-          processDetectedHands(landmarks, handednesses, ms, mainHandle.delegate, performance.now());
-        } catch (err: unknown) {
-          const parts = extractErrorParts(err);
-          shutdownCamera(
-            'error',
-            '⚠️',
-            'Lỗi nhận diện tay (' + parts.name + ': ' + parts.message + ') · Chuyển chuột/cảm ứng',
-          );
-        }
-        return;
-      }
-
-      if (worker) {
-        busy = true;
-        const activeWorker = worker;
-        createScaledBitmap(video, scaled.width, scaled.height)
-          .then((frame) => {
-            if (dead || activeWorker !== worker) {
-              frame.close();
+        if (mainHandle) {
+          const surface = ensureScaleCanvas(scaled.width, scaled.height);
+          const source: HTMLCanvasElement | HTMLVideoElement = surface ? surface.canvas : video;
+          if (surface) {
+            surface.ctx.drawImage(video, 0, 0, scaled.width, scaled.height);
+          }
+          try {
+            const safeTs = now > lastDetectTimestamp ? now : lastDetectTimestamp + 1;
+            lastDetectTimestamp = safeTs;
+            const t0 = performance.now();
+            const detection = mainHandle.model.detectForVideo(source, safeTs);
+            const ms = performance.now() - t0;
+            const landmarks: readonly (readonly WorkerPoint3D[])[] = detection.landmarks.map(
+              (hand) => hand.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
+            );
+            const handednesses: readonly ('Left' | 'Right')[] = detection.landmarks.map((_, idx) => {
+              const cat = detection.handednesses[idx]?.[0]?.categoryName;
+              return cat === 'Left' ? 'Left' : 'Right';
+            });
+            processDetectedHands(landmarks, handednesses, ms, mainHandle.delegate, safeTs);
+          } catch (err: unknown) {
+            const parts = extractErrorParts(err);
+            shutdownCamera(
+              'error',
+              '⚠️',
+              'Lỗi nhận diện tay (' + parts.name + ': ' + parts.message + ') · Chuyển chuột/cảm ứng',
+            );
+            return;
+          }
+        } else if (worker) {
+          busy = true;
+          const activeWorker = worker;
+          createScaledBitmap(video, scaled.width, scaled.height)
+            .then((frame) => {
+              if (dead || activeWorker !== worker) {
+                frame.close();
+                busy = false;
+                return;
+              }
+              activeWorker.postMessage({ type: 'frame', frame, t: now }, [frame]);
+            })
+            .catch((err: unknown) => {
               busy = false;
-              return;
-            }
-            activeWorker.postMessage({ type: 'frame', frame, t: now }, [frame]);
-          })
-          .catch((err: unknown) => {
-            busy = false;
-            if (!dead) {
-              const parts = extractErrorParts(err);
-              shutdownCamera(
-                'error',
-                '⚠️',
-                'Lỗi khung hình (' + parts.name + ': ' + parts.message + ') · Chuyển chuột/cảm ứng',
-              );
-            }
-          });
+              if (!dead) {
+                const parts = extractErrorParts(err);
+                shutdownCamera(
+                  'error',
+                  '⚠️',
+                  'Lỗi khung hình (' +
+                    parts.name +
+                    ': ' +
+                    parts.message +
+                    ') · Chuyển chuột/cảm ứng',
+                );
+              }
+            });
+        }
+      }
+
+      if (!dead) {
+        drawHoloOverlay(performance.now());
       }
     };
 
@@ -1155,7 +1170,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             data.handednesses,
             data.ms,
             data.delegate,
-            performance.now(),
+            data.capturedAtMs,
           );
         };
         worker.onerror = (event: ErrorEvent) => {

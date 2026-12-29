@@ -1,7 +1,13 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import { angularGain, quatBetween } from './motion';
 import { oneEuro, type FilterState } from './one-euro';
-import { distance2d, measureHand, type HandMetrics, type PoseKind } from './pose';
+import {
+  distance2d,
+  measureHand,
+  sanitizeAspectRatio,
+  type HandMetrics,
+  type PoseKind,
+} from './pose';
 import type {
   ActionLock,
   Command,
@@ -34,6 +40,8 @@ interface TwoHandRef {
   readonly spanX: FilterState;
   readonly spanY: FilterState;
   readonly depth: FilterState;
+  readonly anchorA: ScreenPoint;
+  readonly anchorB: ScreenPoint;
 }
 
 interface VelocitySample {
@@ -47,6 +55,7 @@ export interface GestureInternalState {
   readonly lastTimestampMs: number | null;
   readonly lastSeenMs: number | null;
   readonly primaryHandedness: Handedness | null;
+  readonly lastPrimaryPalm: ScreenPoint | null;
   readonly holdSinceMs: number | null;
   readonly holdLostAtMs: number | null;
   readonly tracks: Readonly<Partial<Record<Handedness, PoseTrack>>>;
@@ -54,6 +63,7 @@ export interface GestureInternalState {
   readonly gestureKind: HoloGestureKind;
   readonly lockout: boolean;
   readonly pinching: boolean;
+  readonly dragAnchored: boolean;
   readonly targetId: ObjectId | null;
   readonly hoveredId: ObjectId | null;
   readonly pointer: FilteredPoint | null;
@@ -103,12 +113,13 @@ const MAX_STEP_SCREEN = 0.38;
 const OPENING_RATIO_DELTA = 0.045;
 const PINCH_OPENING_GUARD_RATIO = 0.44;
 const FLICK_MIN_SPEED = 0.44;
-const FLICK_MAX_IDLE_MS = 220;
+const FLICK_MAX_IDLE_MS = 160;
 
 const ROTATE_DEADZONE_PALMS = 0.01;
 const COMFORT_ROTATE_MULTIPLIER = 1.35;
 const SPIN_MIN_SPEED = 0.48;
-const SPIN_MAX_IDLE_MS = 220;
+const SPIN_MAX_IDLE_MS = 160;
+const SINGLE_HAND_FLIP_MAX_DIST = 0.25;
 
 const BRAKE_MAX_DRIFT_PALMS = 0.22;
 const HOVER_STICKY_FACTOR = 1.25;
@@ -126,6 +137,7 @@ const EMPTY_INTERNAL: GestureInternalState = {
   lastTimestampMs: null,
   lastSeenMs: null,
   primaryHandedness: null,
+  lastPrimaryPalm: null,
   holdSinceMs: null,
   holdLostAtMs: null,
   tracks: {},
@@ -133,6 +145,7 @@ const EMPTY_INTERNAL: GestureInternalState = {
   gestureKind: 'idle',
   lockout: false,
   pinching: false,
+  dragAnchored: false,
   targetId: null,
   hoveredId: null,
   pointer: null,
@@ -205,14 +218,28 @@ function observeHands(
   prev: GestureInternalState,
   preferred: Handedness | null,
   nowMs: number,
+  aspectRatio: number,
 ): readonly ObservedHand[] {
+  const rawHands = frame.hands.slice(0, 2);
   const list: ObservedHand[] = [];
-  for (const hand of frame.hands.slice(0, 2)) {
-    const taken = list.some((item) => item.key === hand.handedness);
-    const other: Handedness = hand.handedness === 'Left' ? 'Right' : 'Left';
-    const key = taken ? other : hand.handedness;
+  for (const hand of rawHands) {
+    let key: Handedness;
+    if (rawHands.length === 1 && preferred !== null && prev.lastPrimaryPalm !== null) {
+      const probe = measureHand(hand, prev.tracks[preferred]?.confirmed ?? 'none', aspectRatio);
+      const samePhysicalHand =
+        probe !== null &&
+        Math.hypot(
+          probe.palmCenter.x - prev.lastPrimaryPalm.x,
+          (probe.palmCenter.y - prev.lastPrimaryPalm.y) / aspectRatio,
+        ) <= SINGLE_HAND_FLIP_MAX_DIST;
+      key = samePhysicalHand ? preferred : hand.handedness;
+    } else {
+      const taken = list.some((item) => item.key === hand.handedness);
+      const other: Handedness = hand.handedness === 'Left' ? 'Right' : 'Left';
+      key = taken ? other : hand.handedness;
+    }
     const prevTrack = prev.tracks[key];
-    const info = measureHand(hand, prevTrack?.confirmed ?? 'none');
+    const info = measureHand(hand, prevTrack?.confirmed ?? 'none', aspectRatio);
     if (info) {
       list.push({ key, info, track: advanceTrack(prevTrack, info.pose, nowMs) });
     }
@@ -222,6 +249,39 @@ function observeHands(
   }
   const primary = list.find((item) => item.key === preferred);
   return primary ? [primary, ...list.filter((item) => item !== primary)] : list;
+}
+
+function orderTwoHands(
+  a: ObservedHand,
+  b: ObservedHand,
+  prev: TwoHandRef | null,
+  aspectRatio: number,
+): readonly [ObservedHand, ObservedHand] {
+  if (prev) {
+    const keepDist =
+      Math.hypot(
+        a.info.pinchPoint.x - prev.anchorA.x,
+        (a.info.pinchPoint.y - prev.anchorA.y) / aspectRatio,
+      ) +
+      Math.hypot(
+        b.info.pinchPoint.x - prev.anchorB.x,
+        (b.info.pinchPoint.y - prev.anchorB.y) / aspectRatio,
+      );
+    const swapDist =
+      Math.hypot(
+        a.info.pinchPoint.x - prev.anchorB.x,
+        (a.info.pinchPoint.y - prev.anchorB.y) / aspectRatio,
+      ) +
+      Math.hypot(
+        b.info.pinchPoint.x - prev.anchorA.x,
+        (b.info.pinchPoint.y - prev.anchorA.y) / aspectRatio,
+      );
+    return swapDist < keepDist ? [b, a] : [a, b];
+  }
+  if (a.info.pinchPoint.x !== b.info.pinchPoint.x) {
+    return a.info.pinchPoint.x <= b.info.pinchPoint.x ? [a, b] : [b, a];
+  }
+  return a.key === 'Left' ? [a, b] : [b, a];
 }
 
 function filterPoint(
@@ -241,6 +301,7 @@ function pickMagneticTarget(
   point: ScreenPoint,
   targets: readonly SceneTarget[] | undefined,
   currentHovered: ObjectId | null,
+  aspectRatio: number,
 ): ObjectId | null {
   if (!targets || targets.length === 0) {
     return null;
@@ -248,7 +309,7 @@ function pickMagneticTarget(
   let bestId: ObjectId | null = null;
   let bestDist = Number.POSITIVE_INFINITY;
   for (const target of targets) {
-    const dist = Math.hypot(point.x - target.x, point.y - target.y);
+    const dist = Math.hypot(point.x - target.x, (point.y - target.y) / aspectRatio);
     const effectiveRadius =
       target.id === currentHovered ? target.radius * HOVER_STICKY_FACTOR : target.radius;
     if (dist <= effectiveRadius && dist < bestDist) {
@@ -287,13 +348,18 @@ function computeWindowVelocity(
   };
 }
 
-function isValidTwoHandPair(a: HandMetrics, b: HandMetrics, alreadyTracking: boolean): boolean {
+function isValidTwoHandPair(
+  a: HandMetrics,
+  b: HandMetrics,
+  alreadyTracking: boolean,
+  aspectRatio: number,
+): boolean {
   const minScale = Math.min(a.palmScale, b.palmScale);
   const maxScale = Math.max(a.palmScale, b.palmScale);
   if (maxScale <= 0 || minScale / maxScale < TWO_HAND_MIN_SCALE_RATIO) {
     return false;
   }
-  const dist = distance2d(a.palmCenter, b.palmCenter);
+  const dist = distance2d(a.palmCenter, b.palmCenter, aspectRatio);
   return dist <= (alreadyTracking ? TWO_HAND_TRACK_MAX_DIST : TWO_HAND_ACQUIRE_MAX_DIST);
 }
 
@@ -335,6 +401,7 @@ function releaseCurrent(
     gestureKind: nextKind,
     lockout,
     pinching: false,
+    dragAnchored: false,
     targetId: null,
     dragPoint: null,
     rotatePoint: null,
@@ -348,16 +415,17 @@ function releaseCurrent(
 
 function updateTwoHandTransform(
   s: GestureInternalState,
-  left: HandMetrics,
-  right: HandMetrics,
+  first: HandMetrics,
+  second: HandMetrics,
   targetId: ObjectId | null,
   nowMs: number,
+  aspectRatio: number,
   commands: Command[],
 ): GestureInternalState {
-  const a = left.pinchPoint;
-  const b = right.pinchPoint;
+  const a = first.pinchPoint;
+  const b = second.pinchPoint;
   const prev = s.two;
-  const meanScale = (left.palmScale + right.palmScale) / 2;
+  const meanScale = (first.palmScale + second.palmScale) / 2;
   const nextRef: TwoHandRef = {
     mid: filterPoint(
       prev?.mid ?? null,
@@ -367,14 +435,22 @@ function updateTwoHandTransform(
       DRAG_BETA,
     ),
     spanX: oneEuro(prev?.spanX ?? null, b.x - a.x, nowMs, DRAG_CUTOFF_HZ, DRAG_BETA),
-    spanY: oneEuro(prev?.spanY ?? null, b.y - a.y, nowMs, DRAG_CUTOFF_HZ, DRAG_BETA),
+    spanY: oneEuro(
+      prev?.spanY ?? null,
+      (b.y - a.y) / aspectRatio,
+      nowMs,
+      DRAG_CUTOFF_HZ,
+      DRAG_BETA,
+    ),
     depth: oneEuro(
       prev?.depth ?? null,
-      (right.palmScale - left.palmScale) / meanScale,
+      (second.palmScale - first.palmScale) / meanScale,
       nowMs,
       DEPTH_CUTOFF_HZ,
       DEPTH_BETA,
     ),
+    anchorA: { x: a.x, y: a.y },
+    anchorB: { x: b.x, y: b.y },
   };
   if (prev) {
     const prevSpan = Math.hypot(prev.spanX.x, prev.spanY.x);
@@ -444,27 +520,34 @@ function updatePinchMove(
   const dy = next.y.x - prev.y.x;
   const dtMs = Math.max(1, nowMs - prev.x.t);
   const dist = Math.hypot(dx, dy);
+  const keepMs = Math.max(FLICK_WINDOW_MS, FLICK_MAX_IDLE_MS);
   if (dist < MOVE_DEADZONE_SCREEN || dist > MAX_STEP_SCREEN) {
     return {
       ...base,
-      dragTrail: [
-        ...s.dragTrail.filter((item) => nowMs - item.t <= FLICK_WINDOW_MS),
-        { t: nowMs, dx: 0, dy: 0, dtMs },
-      ],
+      dragTrail: s.dragTrail.filter((item) => nowMs - item.t <= keepMs),
     };
   }
 
-  commands.push({
-    kind: 'move',
-    id: targetId,
-    dx,
-    dy,
-    to: { x: next.x.x, y: next.y.x },
-  });
+  commands.push(
+    s.dragAnchored
+      ? {
+          kind: 'move',
+          id: targetId,
+          dx,
+          dy,
+          to: { x: next.x.x, y: next.y.x },
+        }
+      : {
+          kind: 'move',
+          id: targetId,
+          dx,
+          dy,
+        },
+  );
   const sample: VelocitySample = { t: nowMs, dx, dy, dtMs };
   return {
     ...base,
-    dragTrail: [...s.dragTrail.filter((item) => nowMs - item.t <= FLICK_WINDOW_MS), sample],
+    dragTrail: [...s.dragTrail.filter((item) => nowMs - item.t <= keepMs), sample],
   };
 }
 
@@ -474,6 +557,7 @@ function updateFistRotate(
   palmScale: number,
   targetId: ObjectId | null,
   nowMs: number,
+  aspectRatio: number,
   commands: Command[],
 ): GestureInternalState {
   const prev = s.rotatePoint;
@@ -489,22 +573,22 @@ function updateFistRotate(
 
   const dx = next.x.x - prev.x.x;
   const dy = next.y.x - prev.y.x;
+  const isoDx = dx;
+  const isoDy = dy / aspectRatio;
   const dtMs = Math.max(1, nowMs - prev.x.t);
-  const dist = Math.hypot(dx, dy);
-  if (dist / palmScale < ROTATE_DEADZONE_PALMS || dist > MAX_STEP_SCREEN) {
+  const isoDist = Math.hypot(isoDx, isoDy);
+  const keepMs = Math.max(SPIN_WINDOW_MS, SPIN_MAX_IDLE_MS);
+  if (isoDist / palmScale < ROTATE_DEADZONE_PALMS || isoDist > MAX_STEP_SCREEN) {
     return {
       ...base,
-      rotateTrail: [
-        ...s.rotateTrail.filter((item) => nowMs - item.t <= SPIN_WINDOW_MS),
-        { t: nowMs, dx: 0, dy: 0, dtMs },
-      ],
+      rotateTrail: s.rotateTrail.filter((item) => nowMs - item.t <= keepMs),
     };
   }
 
-  const speedPalmsPerSec = (dist * MS_PER_SECOND) / dtMs / palmScale;
+  const speedPalmsPerSec = (isoDist * MS_PER_SECOND) / dtMs / palmScale;
   const gain = angularGain(speedPalmsPerSec) * COMFORT_ROTATE_MULTIPLIER;
-  const scaledDx = dx * gain;
-  const scaledDy = dy * gain;
+  const scaledDx = isoDx * gain;
+  const scaledDy = isoDy * gain;
   commands.push(
     targetId !== null
       ? { kind: 'rotate', id: targetId, dx: scaledDx, dy: scaledDy }
@@ -513,7 +597,7 @@ function updateFistRotate(
   const sample: VelocitySample = { t: nowMs, dx: scaledDx, dy: scaledDy, dtMs };
   return {
     ...base,
-    rotateTrail: [...s.rotateTrail.filter((item) => nowMs - item.t <= SPIN_WINDOW_MS), sample],
+    rotateTrail: [...s.rotateTrail.filter((item) => nowMs - item.t <= keepMs), sample],
   };
 }
 
@@ -533,7 +617,14 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
   }
 
   const commands: Command[] = [];
-  const hands = observeHands(frame, prev, state.active ? prev.primaryHandedness : null, nowMs);
+  const aspectRatio = sanitizeAspectRatio(frame.aspectRatio);
+  const hands = observeHands(
+    frame,
+    prev,
+    state.active ? prev.primaryHandedness : null,
+    nowMs,
+    aspectRatio,
+  );
   const primary = hands[0];
   const secondary = hands[1];
   const actionLock: ActionLock = frame.actionLock ?? 'auto';
@@ -553,6 +644,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
             ...released,
             lastTimestampMs: nowMs,
             primaryHandedness: null,
+            lastPrimaryPalm: null,
             hoveredId: null,
             pointer: null,
             brakeAnchor: null,
@@ -570,6 +662,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
         internal: {
           ...prev,
           lastTimestampMs: nowMs,
+          dragAnchored: false,
           dragPoint: null,
           rotatePoint: null,
           two: null,
@@ -591,6 +684,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     tracks,
     lastTimestampMs: nowMs,
     lastSeenMs: nowMs,
+    lastPrimaryPalm: { x: primary.info.palmCenter.x, y: primary.info.palmCenter.y },
   };
 
   if (!state.active) {
@@ -668,34 +762,31 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     secondary !== undefined &&
     primary.track.confirmed === 'pinch' &&
     secondary.track.confirmed === 'pinch' &&
-    isValidTwoHandPair(primary.info, secondary.info, s.engagement === 'two_hand');
+    isValidTwoHandPair(primary.info, secondary.info, s.engagement === 'two_hand', aspectRatio);
 
   // --- (P1) 🟢 2 TAY CÙNG CHỤM: Phóng to / Thu nhỏ + Xoay trục 2 tay ---
   if (bothPinch && secondary !== undefined) {
-    const left = primary.key === 'Left' ? primary : secondary;
-    const right = primary.key === 'Left' ? secondary : primary;
+    const [first, second] = orderTwoHands(primary, secondary, s.two, aspectRatio);
     const midPt: ScreenPoint = {
-      x: (left.info.pinchPoint.x + right.info.pinchPoint.x) / 2,
-      y: (left.info.pinchPoint.y + right.info.pinchPoint.y) / 2,
+      x: (first.info.pinchPoint.x + second.info.pinchPoint.x) / 2,
+      y: (first.info.pinchPoint.y + second.info.pinchPoint.y) / 2,
     };
     const chosenId =
       s.engagement === 'two_hand'
         ? (s.targetId ?? activeFallbackId)
-        : (activeFallbackId ?? pickMagneticTarget(midPt, frame.targets, s.hoveredId));
+        : (activeFallbackId ?? pickMagneticTarget(midPt, frame.targets, s.hoveredId, aspectRatio));
 
     if (s.engagement !== 'two_hand') {
       s = releaseCurrent(s, nowMs, commands, false, false);
       if (chosenId !== null) {
         commands.push({ kind: 'select', id: chosenId });
-        commands.push({ kind: 'brake', id: chosenId });
         commands.push({
           kind: 'grab',
           id: chosenId,
-          points: [left.info.pinchPoint, right.info.pinchPoint],
+          points: [first.info.pinchPoint, second.info.pinchPoint],
         });
       } else {
-        commands.push({ kind: 'brake' });
-        commands.push({ kind: 'grab', points: [left.info.pinchPoint, right.info.pinchPoint] });
+        commands.push({ kind: 'grab', points: [first.info.pinchPoint, second.info.pinchPoint] });
       }
       s = {
         ...s,
@@ -710,7 +801,15 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
       };
     }
 
-    const updated = updateTwoHandTransform(s, left.info, right.info, s.targetId, nowMs, commands);
+    const updated = updateTwoHandTransform(
+      s,
+      first.info,
+      second.info,
+      s.targetId,
+      nowMs,
+      aspectRatio,
+      commands,
+    );
     return { state: { ...state, internal: updated }, commands };
   }
 
@@ -737,8 +836,13 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     (primary.track.confirmed === 'fist' ||
       (actionLock === 'rotate' && primary.track.confirmed === 'pinch'));
 
+  if (s.engagement === 'fist_rotate' && !wantsRotate) {
+    const slippedToPinch = actionLock === 'auto' && primary.track.confirmed === 'pinch';
+    s = releaseCurrent(s, nowMs, commands, true, slippedToPinch);
+  }
+
   // --- (P2) 🟡 1 TAY CHỤM: CHỈ Cầm dính 1:1 & Gạt hình (100% không xoay nhầm) ---
-  if (wantsMove) {
+  if (wantsMove && !s.lockout) {
     const moveSource =
       primary.track.confirmed === 'fist' ? primary.info.palmCenter : primary.info.pinchPoint;
     const moveRatio = primary.track.confirmed === 'fist' ? 0 : primary.info.pinchRatio;
@@ -746,21 +850,20 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     if (s.engagement !== 'pinch_move') {
       s = releaseCurrent(s, nowMs, commands, false, false);
       const picked =
-        pickMagneticTarget(moveSource, frame.targets, s.hoveredId) ??
+        pickMagneticTarget(moveSource, frame.targets, s.hoveredId, aspectRatio) ??
         s.hoveredId ??
         activeFallbackId;
       if (picked !== null) {
         commands.push({ kind: 'select', id: picked });
-        commands.push({ kind: 'brake', id: picked });
         commands.push({ kind: 'grab', id: picked, points: [moveSource] });
       } else {
-        commands.push({ kind: 'brake' });
         commands.push({ kind: 'grab', points: [moveSource] });
       }
       s = {
         ...s,
         engagement: 'pinch_move',
         pinching: true,
+        dragAnchored: true,
         targetId: picked,
         hoveredId: picked,
         dragPoint: null,
@@ -781,24 +884,21 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
   }
 
   // --- (P3) 🟣 1 TAY NẮM ĐẤM: CHỈ Xoay 360° mọi hướng (100% không cầm/gạt nhầm) ---
-  if (wantsRotate) {
+  if (wantsRotate && !s.lockout) {
     const rotateSource =
       primary.track.confirmed === 'pinch' ? primary.info.pinchPoint : primary.info.palmCenter;
 
     if (s.engagement !== 'fist_rotate') {
       s = releaseCurrent(s, nowMs, commands, false, false);
-      const rotateId = activeFallbackId ?? s.hoveredId;
+      const rotateId = s.hoveredId ?? activeFallbackId;
       if (rotateId !== null) {
         commands.push({ kind: 'select', id: rotateId });
-        commands.push({ kind: 'brake', id: rotateId });
-        commands.push({ kind: 'grab', id: rotateId, points: [rotateSource] });
-      } else {
-        commands.push({ kind: 'brake' });
       }
       s = {
         ...s,
         engagement: 'fist_rotate',
         pinching: false,
+        dragAnchored: false,
         targetId: rotateId,
         rotatePoint: null,
         rotateTrail: [],
@@ -814,18 +914,15 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
       primary.info.palmScale,
       s.targetId,
       nowMs,
+      aspectRatio,
       commands,
     );
     return { state: { ...state, internal: updated }, commands };
   }
 
-  if (s.engagement === 'fist_rotate') {
-    s = releaseCurrent(s, nowMs, commands, true, false);
-  }
-
   // --- (P4) 🔵 1 NGÓN TRỎ CHỈ THẲNG: Rà ngắm & chọn hình từ tính (không kích phanh) ---
   if (primary.track.confirmed === 'point') {
-    const hoveredId = pickMagneticTarget(pointerPos, frame.targets, s.hoveredId);
+    const hoveredId = pickMagneticTarget(pointerPos, frame.targets, s.hoveredId, aspectRatio);
     commands.push({ kind: 'hover', id: hoveredId, point: pointerPos });
     return {
       state: {
@@ -844,7 +941,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
   }
 
   // --- (P5) 🔴 XÒE THẲNG ĐỦ 5 NGÓN: Phanh dừng tức thì (có bảo vệ 320ms sau khi vừa gạt/xoay) ---
-  const hoveredId = pickMagneticTarget(pointerPos, frame.targets, s.hoveredId);
+  const hoveredId = pickMagneticTarget(pointerPos, frame.targets, s.hoveredId, aspectRatio);
   commands.push({ kind: 'hover', id: hoveredId, point: pointerPos });
 
   let stillSinceMs = s.stillSinceMs;
@@ -862,7 +959,8 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
       stillSinceMs = nowMs;
     } else {
       const driftPalms =
-        Math.hypot(palmPt.x - brakeAnchor.x, palmPt.y - brakeAnchor.y) / primary.info.palmScale;
+        Math.hypot(palmPt.x - brakeAnchor.x, (palmPt.y - brakeAnchor.y) / aspectRatio) /
+        primary.info.palmScale;
       if (driftPalms > BRAKE_MAX_DRIFT_PALMS) {
         brakeAnchor = palmPt;
         stillSinceMs = nowMs;

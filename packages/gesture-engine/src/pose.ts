@@ -63,6 +63,8 @@ const POINT_MAX_EXTENDED = 2;
 
 const PINCH_ENTER_RATIO = 0.4;
 const PINCH_EXIT_RATIO = 0.54;
+const PINCH_ENTER_MIN_REACH_RATIO = 1.12;
+const PINCH_EXIT_MIN_REACH_RATIO = 1.0;
 const FINGER_EXTENDED_COS = 0.48;
 const FINGER_CURLED_COS = 0.34;
 const FINGER_EXTENDED_WRIST_RATIO = 1.03;
@@ -72,25 +74,41 @@ const FIST_EXIT_REACH_RATIO = 1.4;
 const FIST_ENTER_MEAN_TIP_RATIO = 0.98;
 const FIST_EXIT_MEAN_TIP_RATIO = 1.15;
 const THUMB_EXTENDED_RATIO = 0.62;
+const MIN_ASPECT_RATIO = 0.1;
+const MAX_ASPECT_RATIO = 10;
 
-export function distance3d(a: Vec3, b: Vec3): number {
-  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+export function sanitizeAspectRatio(aspectRatio: number | undefined): number {
+  if (
+    aspectRatio !== undefined &&
+    Number.isFinite(aspectRatio) &&
+    aspectRatio >= MIN_ASPECT_RATIO &&
+    aspectRatio <= MAX_ASPECT_RATIO
+  ) {
+    return aspectRatio;
+  }
+  return 1;
 }
 
-export function distance2d(a: Vec3, b: Vec3): number {
-  return Math.hypot(a.x - b.x, a.y - b.y);
+export function distance3d(a: Vec3, b: Vec3, aspectRatio = 1): number {
+  const invAspect = 1 / sanitizeAspectRatio(aspectRatio);
+  return Math.hypot(a.x - b.x, (a.y - b.y) * invAspect, a.z - b.z);
+}
+
+export function distance2d(a: Vec3, b: Vec3, aspectRatio = 1): number {
+  const invAspect = 1 / sanitizeAspectRatio(aspectRatio);
+  return Math.hypot(a.x - b.x, (a.y - b.y) * invAspect);
 }
 
 function isFiniteVec3(v: Vec3 | undefined): v is Vec3 {
   return v !== undefined && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
 }
 
-function computeJointCos(mcp: Vec3, pip: Vec3, tip: Vec3): number {
+function computeJointCos(mcp: Vec3, pip: Vec3, tip: Vec3, invAspect: number): number {
   const ax = pip.x - mcp.x;
-  const ay = pip.y - mcp.y;
+  const ay = (pip.y - mcp.y) * invAspect;
   const az = pip.z - mcp.z;
   const bx = tip.x - pip.x;
-  const by = tip.y - pip.y;
+  const by = (tip.y - pip.y) * invAspect;
   const bz = tip.z - pip.z;
   const lenA = Math.hypot(ax, ay, az);
   const lenB = Math.hypot(bx, by, bz);
@@ -125,7 +143,11 @@ function computeAverage(landmarks: readonly Vec3[], indices: readonly number[]):
  * - open: xòe thẳng đủ 5 ngón
  * - none: trạng thái trung gian nghỉ
  */
-export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): HandMetrics | null {
+export function measureHand(
+  hand: DetectedHand,
+  prevPose: PoseKind = 'none',
+  aspectRatio = 1,
+): HandMetrics | null {
   const { landmarks } = hand;
   if (landmarks.length < MIN_LANDMARK_COUNT) {
     return null;
@@ -145,7 +167,9 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     return null;
   }
 
-  const palmScale = distance3d(wrist, middleMcp);
+  const safeAspect = sanitizeAspectRatio(aspectRatio);
+  const invAspect = 1 / safeAspect;
+  const palmScale = distance3d(wrist, middleMcp, safeAspect);
   if (palmScale < MIN_PALM_SCALE) {
     return null;
   }
@@ -172,10 +196,10 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     if (!isFiniteVec3(mcp) || !isFiniteVec3(pip) || !isFiniteVec3(tip)) {
       return null;
     }
-    const pipDist = distance3d(wrist, pip);
-    const tipDist = distance3d(wrist, tip);
-    const jointCos = computeJointCos(mcp, pip, tip);
-    sumTipToPalm += distance3d(tip, palmCenter);
+    const pipDist = distance3d(wrist, pip, safeAspect);
+    const tipDist = distance3d(wrist, tip, safeAspect);
+    const jointCos = computeJointCos(mcp, pip, tip, invAspect);
+    sumTipToPalm += distance3d(tip, palmCenter, safeAspect);
 
     const isExt =
       jointCos >= FINGER_EXTENDED_COS && tipDist > pipDist * FINGER_EXTENDED_WRIST_RATIO;
@@ -196,15 +220,17 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
   }
 
   const meanTipToPalmRatio = sumTipToPalm / FINGER_CHAINS.length / palmScale;
-  const thumbExtended = distance3d(thumbTip, pinkyMcp) / palmScale >= THUMB_EXTENDED_RATIO;
-  const pinchRatio = distance3d(thumbTip, indexTip) / palmScale;
-  const indexReachRatio = distance3d(wrist, indexTip) / palmScale;
+  const thumbExtended =
+    distance3d(thumbTip, pinkyMcp, safeAspect) / palmScale >= THUMB_EXTENDED_RATIO;
+  const pinchRatio = distance3d(thumbTip, indexTip, safeAspect) / palmScale;
+  const indexReachRatio = distance3d(wrist, indexTip, safeAspect) / palmScale;
 
   const wasFist = prevPose === 'fist';
   const wasPinch = prevPose === 'pinch';
   const wasOpen = prevPose === 'open';
 
   const pinchLimit = wasPinch ? PINCH_EXIT_RATIO : PINCH_ENTER_RATIO;
+  const pinchMinReach = wasPinch ? PINCH_EXIT_MIN_REACH_RATIO : PINCH_ENTER_MIN_REACH_RATIO;
   const fistCurledLimit = wasFist ? FIST_EXIT_CURLED : FIST_ENTER_CURLED;
   const fistReachLimit = wasFist ? FIST_EXIT_REACH_RATIO : FIST_ENTER_REACH_RATIO;
   const fistMeanTipLimit = wasFist ? FIST_EXIT_MEAN_TIP_RATIO : FIST_ENTER_MEAN_TIP_RATIO;
@@ -216,7 +242,7 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     meanTipToPalmRatio <= fistMeanTipLimit &&
     (!wasPinch || indexReachRatio < FIST_ENTER_REACH_RATIO);
 
-  const isPinch = !isFist && pinchRatio <= pinchLimit;
+  const isPinch = !isFist && pinchRatio <= pinchLimit && indexReachRatio >= pinchMinReach;
 
   const isPoint =
     !isFist &&
@@ -264,8 +290,12 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
   };
 }
 
-export function classifyHand(hand: DetectedHand, prevPose: PoseKind = 'none'): PoseKind {
-  return measureHand(hand, prevPose)?.pose ?? 'none';
+export function classifyHand(
+  hand: DetectedHand,
+  prevPose: PoseKind = 'none',
+  aspectRatio = 1,
+): PoseKind {
+  return measureHand(hand, prevPose, aspectRatio)?.pose ?? 'none';
 }
 
 export function classifyPose(frame: HandFrame): PoseKind {
@@ -273,5 +303,5 @@ export function classifyPose(frame: HandFrame): PoseKind {
   if (!firstHand) {
     return 'none';
   }
-  return classifyHand(firstHand, 'none');
+  return classifyHand(firstHand, 'none', frame.aspectRatio);
 }

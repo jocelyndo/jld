@@ -40,6 +40,7 @@ export type WorkerResponse =
       readonly type: 'result';
       readonly landmarks: readonly (readonly WorkerPoint3D[])[];
       readonly handednesses: readonly ('Left' | 'Right')[];
+      readonly capturedAtMs: number;
       readonly ms: number;
       readonly delegate: LandmarkerDelegate;
       readonly inputWidth: number;
@@ -118,6 +119,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>): Promise<void> => {
       type: 'result',
       landmarks,
       handednesses,
+      capturedAtMs: t,
       ms: elapsedMs,
       delegate: handle.delegate,
       inputWidth,
