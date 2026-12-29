@@ -3,3 +3,4 @@ export * from './types';
 export * from './one-euro';
 export * from './pose';
 export * from './machine';
+export * from './motion';

@@ -1,4 +1,5 @@
 # 0001 Kiến trúc
+
 Trạng thái: đề xuất
 Bối cảnh:
 Quyết định: modular monolith, lõi TypeScript thuần.

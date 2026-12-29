@@ -1,9 +1,62 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
-import type {Plane,PointId,Vec3} from '@jld/geo-kernel';
+import type { Plane, PointId, Vec3 } from '@jld/geo-kernel';
+
+export type ObjectId = string;
+
+export interface ScreenPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface Quat {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly w: number;
+}
+
+export interface SceneTarget {
+  readonly id: ObjectId;
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+}
+
+export type HoloGestureKind =
+  'idle' | 'hover' | 'grab_move' | 'flick' | 'fist_rotate' | 'two_hand_zoom' | 'brake';
+
 export type Command =
- | {kind:'rotate';dx:number;dy:number} | {kind:'spin';velocity:number} | {kind:'brake'}
- | {kind:'zoom';factor:number} | {kind:'toss';speed:number} | {kind:'dragPoint';id:PointId;to:Vec3}
- | {kind:'cut';plane:Plane} | {kind:'undo'} | {kind:'redo'};
-export interface HandFrame {readonly timestampMs:number;readonly hands:readonly {readonly landmarks:readonly Vec3[];readonly handedness:'Left'|'Right'}[]}
-export type GestureMode='explore'|'construct'|'cut_unfold'|'play';
-export interface GestureState {readonly mode:GestureMode;readonly active:boolean;readonly sinceMs:number|null}
+  | { kind: 'hover'; id: ObjectId | null; point: ScreenPoint | null }
+  | { kind: 'select'; id: ObjectId }
+  | { kind: 'move'; id: ObjectId; dx: number; dy: number }
+  | { kind: 'flick'; id: ObjectId; vx: number; vy: number }
+  | { kind: 'rotate'; dx: number; dy: number; id?: ObjectId }
+  | { kind: 'spin'; velocity: number; velocityY?: number; id?: ObjectId }
+  | { kind: 'grab'; points: readonly ScreenPoint[]; id?: ObjectId }
+  | { kind: 'release'; id?: ObjectId }
+  | { kind: 'transform'; panX: number; panY: number; rotation: Quat; factor: number; id?: ObjectId }
+  | { kind: 'brake'; id?: ObjectId }
+  | { kind: 'zoom'; factor: number; id?: ObjectId }
+  | { kind: 'toss'; speed: number; id?: ObjectId }
+  | { kind: 'dragPoint'; id: PointId; to: Vec3 }
+  | { kind: 'cut'; plane: Plane }
+  | { kind: 'undo' }
+  | { kind: 'redo' };
+
+export interface HandFrame {
+  readonly timestampMs: number;
+  readonly hands: readonly {
+    readonly landmarks: readonly Vec3[];
+    readonly handedness: 'Left' | 'Right';
+  }[];
+  readonly targets?: readonly SceneTarget[];
+  readonly activeObjectId?: ObjectId | null;
+}
+
+export type GestureMode = 'explore' | 'construct' | 'cut_unfold' | 'play';
+
+export interface GestureState {
+  readonly mode: GestureMode;
+  readonly active: boolean;
+  readonly sinceMs: number | null;
+}

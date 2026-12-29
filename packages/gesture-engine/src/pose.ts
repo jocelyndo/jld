@@ -1,3 +1,237 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
-import type {HandFrame} from './types';
-export function classifyPose(_frame:HandFrame):'open'|'fist'|'pinch'|'none'{ throw new Error('NOT_IMPLEMENTED'); }
+import type { Vec3 } from '@jld/geo-kernel';
+import type { HandFrame } from './types';
+
+export type PoseKind = 'open' | 'fist' | 'pinch' | 'none';
+export type DetectedHand = HandFrame['hands'][number];
+
+export interface HandMetrics {
+  readonly handedness: 'Left' | 'Right';
+  readonly palmCenter: Vec3;
+  readonly pinchPoint: Vec3;
+  readonly indexTip: Vec3;
+  readonly palmScale: number;
+  readonly pinchRatio: number;
+  readonly extendedFingerCount: number;
+  readonly curledFingerCount: number;
+  readonly thumbExtended: boolean;
+  readonly pose: PoseKind;
+  readonly spread: boolean;
+}
+
+const MIN_LANDMARK_COUNT = 21;
+const MIN_PALM_SCALE = 1e-4;
+const MIN_BONE_LEN = 1e-5;
+
+const WRIST_IDX = 0;
+const THUMB_TIP_IDX = 4;
+const INDEX_MCP_IDX = 5;
+const INDEX_PIP_IDX = 6;
+const INDEX_TIP_IDX = 8;
+const MIDDLE_MCP_IDX = 9;
+const MIDDLE_PIP_IDX = 10;
+const MIDDLE_TIP_IDX = 12;
+const RING_MCP_IDX = 13;
+const RING_PIP_IDX = 14;
+const RING_TIP_IDX = 16;
+const PINKY_MCP_IDX = 17;
+const PINKY_PIP_IDX = 18;
+const PINKY_TIP_IDX = 20;
+
+const PALM_LANDMARK_INDICES: readonly number[] = [
+  WRIST_IDX,
+  INDEX_MCP_IDX,
+  MIDDLE_MCP_IDX,
+  RING_MCP_IDX,
+  PINKY_MCP_IDX,
+];
+
+const FINGER_CHAINS: readonly (readonly [number, number, number])[] = [
+  [INDEX_MCP_IDX, INDEX_PIP_IDX, INDEX_TIP_IDX],
+  [MIDDLE_MCP_IDX, MIDDLE_PIP_IDX, MIDDLE_TIP_IDX],
+  [RING_MCP_IDX, RING_PIP_IDX, RING_TIP_IDX],
+  [PINKY_MCP_IDX, PINKY_PIP_IDX, PINKY_TIP_IDX],
+];
+
+const ALL_NON_THUMB_FINGERS = 4;
+const OPEN_ENTER_FINGERS = 4;
+const OPEN_EXIT_FINGERS = 3;
+const FIST_ENTER_CURLED = 4;
+const FIST_EXIT_CURLED = 3;
+
+const PINCH_ENTER_RATIO = 0.4;
+const PINCH_EXIT_RATIO = 0.56;
+const FINGER_EXTENDED_COS = 0.5;
+const FINGER_CURLED_COS = 0.3;
+const FINGER_EXTENDED_WRIST_RATIO = 1.03;
+const FINGER_CURLED_WRIST_RATIO = 1.02;
+const FIST_ENTER_REACH_RATIO = 1.24;
+const FIST_EXIT_REACH_RATIO = 1.36;
+const THUMB_EXTENDED_RATIO = 0.62;
+
+export function distance3d(a: Vec3, b: Vec3): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+export function distance2d(a: Vec3, b: Vec3): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function isFiniteVec3(v: Vec3 | undefined): v is Vec3 {
+  return v !== undefined && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
+}
+
+function computeJointCos(mcp: Vec3, pip: Vec3, tip: Vec3): number {
+  const ax = pip.x - mcp.x;
+  const ay = pip.y - mcp.y;
+  const az = pip.z - mcp.z;
+  const bx = tip.x - pip.x;
+  const by = tip.y - pip.y;
+  const bz = tip.z - pip.z;
+  const lenA = Math.hypot(ax, ay, az);
+  const lenB = Math.hypot(bx, by, bz);
+  if (lenA < MIN_BONE_LEN || lenB < MIN_BONE_LEN) {
+    return 0;
+  }
+  return (ax * bx + ay * by + az * bz) / (lenA * lenB);
+}
+
+function computeAverage(landmarks: readonly Vec3[], indices: readonly number[]): Vec3 | null {
+  let sx = 0;
+  let sy = 0;
+  let sz = 0;
+  for (const idx of indices) {
+    const pt = landmarks[idx];
+    if (!isFiniteVec3(pt)) {
+      return null;
+    }
+    sx += pt.x;
+    sy += pt.y;
+    sz += pt.z;
+  }
+  const count = indices.length;
+  return { x: sx / count, y: sy / count, z: sz / count };
+}
+
+/** Phân loại 4 trạng thái tách bạch (open, pinch, fist, none) theo cỡ bàn tay và hysteresis. */
+export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): HandMetrics | null {
+  const { landmarks } = hand;
+  if (landmarks.length < MIN_LANDMARK_COUNT) {
+    return null;
+  }
+  const wrist = landmarks[WRIST_IDX];
+  const thumbTip = landmarks[THUMB_TIP_IDX];
+  const indexTip = landmarks[INDEX_TIP_IDX];
+  const middleMcp = landmarks[MIDDLE_MCP_IDX];
+  const pinkyMcp = landmarks[PINKY_MCP_IDX];
+  if (
+    !isFiniteVec3(wrist) ||
+    !isFiniteVec3(thumbTip) ||
+    !isFiniteVec3(indexTip) ||
+    !isFiniteVec3(middleMcp) ||
+    !isFiniteVec3(pinkyMcp)
+  ) {
+    return null;
+  }
+
+  const palmScale = distance3d(wrist, middleMcp);
+  if (palmScale < MIN_PALM_SCALE) {
+    return null;
+  }
+
+  const palmCenter = computeAverage(landmarks, PALM_LANDMARK_INDICES);
+  if (!palmCenter) {
+    return null;
+  }
+
+  let extendedFingerCount = 0;
+  let curledFingerCount = 0;
+  for (const [mcpIdx, pipIdx, tipIdx] of FINGER_CHAINS) {
+    const mcp = landmarks[mcpIdx];
+    const pip = landmarks[pipIdx];
+    const tip = landmarks[tipIdx];
+    if (!isFiniteVec3(mcp) || !isFiniteVec3(pip) || !isFiniteVec3(tip)) {
+      return null;
+    }
+    const pipDist = distance3d(wrist, pip);
+    const tipDist = distance3d(wrist, tip);
+    const jointCos = computeJointCos(mcp, pip, tip);
+
+    if (jointCos >= FINGER_EXTENDED_COS && tipDist > pipDist * FINGER_EXTENDED_WRIST_RATIO) {
+      extendedFingerCount += 1;
+    }
+    if (jointCos <= FINGER_CURLED_COS || tipDist <= pipDist * FINGER_CURLED_WRIST_RATIO) {
+      curledFingerCount += 1;
+    }
+  }
+
+  const thumbExtended = distance3d(thumbTip, pinkyMcp) / palmScale >= THUMB_EXTENDED_RATIO;
+  const pinchRatio = distance3d(thumbTip, indexTip) / palmScale;
+  const indexReachRatio = distance3d(wrist, indexTip) / palmScale;
+
+  const wasFist = prevPose === 'fist';
+  const wasPinch = prevPose === 'pinch';
+  const wasOpen = prevPose === 'open';
+
+  const pinchLimit = wasPinch ? PINCH_EXIT_RATIO : PINCH_ENTER_RATIO;
+  const fistCurledLimit = wasFist ? FIST_EXIT_CURLED : FIST_ENTER_CURLED;
+  const fistReachLimit = wasFist ? FIST_EXIT_REACH_RATIO : FIST_ENTER_REACH_RATIO;
+  const openFingerLimit = wasOpen ? OPEN_EXIT_FINGERS : OPEN_ENTER_FINGERS;
+
+  // Nắm đấm: 4 ngón gập sát vào lòng bàn tay (tách tuyệt đối với chụm cái+trỏ vươn ra).
+  const isFist =
+    curledFingerCount >= fistCurledLimit &&
+    indexReachRatio < fistReachLimit &&
+    (!wasPinch || curledFingerCount === ALL_NON_THUMB_FINGERS);
+
+  // Chụm cái+trỏ: hai đầu ngón chạm gần nhau và không phải nắm đấm kín.
+  const isPinch = !isFist && pinchRatio <= pinchLimit;
+
+  // Xòe 5 ngón: các ngón duỗi mở rõ ràng và không chụm.
+  const isOpen =
+    !isFist &&
+    !isPinch &&
+    extendedFingerCount >= openFingerLimit &&
+    thumbExtended &&
+    pinchRatio > PINCH_ENTER_RATIO;
+
+  let pose: PoseKind = 'none';
+  if (isFist) {
+    pose = 'fist';
+  } else if (isPinch) {
+    pose = 'pinch';
+  } else if (isOpen) {
+    pose = 'open';
+  }
+
+  return {
+    handedness: hand.handedness,
+    palmCenter,
+    pinchPoint: {
+      x: (thumbTip.x + indexTip.x) / 2,
+      y: (thumbTip.y + indexTip.y) / 2,
+      z: (thumbTip.z + indexTip.z) / 2,
+    },
+    indexTip,
+    palmScale,
+    pinchRatio,
+    extendedFingerCount,
+    curledFingerCount,
+    thumbExtended,
+    pose,
+    spread:
+      pose === 'open' && extendedFingerCount >= (wasOpen ? OPEN_EXIT_FINGERS : OPEN_ENTER_FINGERS),
+  };
+}
+
+export function classifyHand(hand: DetectedHand, prevPose: PoseKind = 'none'): PoseKind {
+  return measureHand(hand, prevPose)?.pose ?? 'none';
+}
+
+export function classifyPose(frame: HandFrame): PoseKind {
+  const firstHand = frame.hands[0];
+  if (!firstHand) {
+    return 'none';
+  }
+  return classifyHand(firstHand, 'none');
+}
