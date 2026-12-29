@@ -2,8 +2,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   angularGain,
+  axisAssist,
   BRAKE_HOLD_MS,
   createGestureState,
+  EDGE_ZONE_MARGIN,
+  edgeOrbitVelocity,
   GAIN_MAX,
   GAIN_MIN,
   POINT_DWELL_MS,
@@ -11,6 +14,7 @@ import {
   POST_RELEASE_BRAKE_GUARD_MS,
   quatBetween,
   step,
+  velocityGain,
   type ActionLock,
   type Command,
   type HandFrame,
@@ -43,26 +47,26 @@ function seq(
 const kinds = (commands: readonly Command[]): readonly string[] => commands.map((c) => c.kind);
 const start = () => createGestureState('explore', true);
 
-describe('T1-G 1 ngón trỏ (🔵/🟡): dwell 1,4s chưa khóa; đủ 1,5s khóa & dời 1:1 + flick', () => {
-  it('giữ 1 ngón trỏ 1,4s dù rung nhẹ <= 0.035 vẫn chưa khóa; đủ 1,5s khóa cube-2 & dời 1:1', () => {
+describe('T1-G 1 ngón trỏ (🔵/🟡): dwell 0,5s chưa khóa; đủ 0,6s khóa & dời 1:1 + flick', () => {
+  it('giữ 1 ngón trỏ 0,5s dù rung nhẹ <= 0.035 vẫn chưa khóa; đủ 0,6s khóa cube-2 & dời 1:1', () => {
     const jitterRadius = POINT_DWELL_RADIUS * 0.45;
     const dwellOptions = { targets: MULTI_TARGETS, activeObjectId: 'pyramid-1' };
 
     const beforeLock = replay(start(), [
       makeFrame(0, [{ pose: 'point', x: 0.6, y: 0.62 }], dwellOptions),
-      makeFrame(500, [{ pose: 'point', x: 0.6 + jitterRadius, y: 0.62 }], dwellOptions),
+      makeFrame(200, [{ pose: 'point', x: 0.6 + jitterRadius, y: 0.62 }], dwellOptions),
       makeFrame(
-        1000,
+        350,
         [{ pose: 'point', x: 0.6 - jitterRadius, y: 0.62 + jitterRadius }],
         dwellOptions,
       ),
-      makeFrame(1400, [{ pose: 'point', x: 0.6, y: 0.62 - jitterRadius }], dwellOptions),
+      makeFrame(500, [{ pose: 'point', x: 0.6, y: 0.62 - jitterRadius }], dwellOptions),
     ]);
 
     expect(beforeLock.state.internal?.engagement).toBe('idle');
     expect(beforeLock.state.internal?.gestureKind).toBe('dwell');
     expect(beforeLock.state.dwellTargetId).toBe('cube-2');
-    expect(beforeLock.state.dwellProgress).toBeGreaterThan(0.9);
+    expect(beforeLock.state.dwellProgress).toBeGreaterThan(0.8);
     expect(beforeLock.state.dwellProgress).toBeLessThan(1);
     expect(kinds(beforeLock.commands)).not.toContain('select');
     expect(kinds(beforeLock.commands)).not.toContain('move');
@@ -409,5 +413,155 @@ describe('T1-G khắc phục đẳng hướng xoay 1 tay pinch trên màn hình 
 
     expect(sumDx).toBeGreaterThan(0.1);
     expect(Math.abs(sumDx - sumDy) / sumDx).toBeLessThan(0.05);
+  });
+});
+
+describe('T1-G Pha 1 nhẹ tay tức thì', () => {
+  it('Velocity-Based CD Gain có tỷ lệ GAIN_MAX/GAIN_MIN trong [3.0, 3.5] và an toàn với dt<=0, NaN, Infinity', () => {
+    const ratio = GAIN_MAX / GAIN_MIN;
+    expect(ratio).toBeGreaterThanOrEqual(3.0);
+    expect(ratio).toBeLessThanOrEqual(3.5);
+    expect(velocityGain(0.05, 0, 0.12)).toBe(GAIN_MIN);
+    expect(velocityGain(0.05, -10, 0.12)).toBe(GAIN_MIN);
+    expect(velocityGain(Number.NaN, 16, 0.12)).toBe(GAIN_MIN);
+    expect(velocityGain(0.05, 16, 0)).toBe(GAIN_MIN);
+    expect(angularGain(Number.NaN)).toBe(GAIN_MIN);
+    expect(angularGain(Number.POSITIVE_INFINITY)).toBe(GAIN_MIN);
+
+    const opts = { targets: MULTI_TARGETS, activeObjectId: 'cube-2' };
+    const first = step(start(), makeFrame(100, [{ pose: 'pinch', x: 0.4, y: 0.5 }], opts));
+    const sameTs = step(first.state, makeFrame(100, [{ pose: 'pinch', x: 0.45, y: 0.5 }], opts));
+    const backTs = step(first.state, makeFrame(80, [{ pose: 'pinch', x: 0.45, y: 0.5 }], opts));
+    expect(sameTs.commands).toHaveLength(0);
+    expect(sameTs.state).toBe(first.state);
+    expect(backTs.commands).toHaveLength(0);
+    expect(backTs.state).toBe(first.state);
+  });
+
+  it('Velocity-Based CD Gain: cùng quãng đường 0.12 nhưng vẩy nhanh tạo góc xoay lớn hơn rõ rệt so với nhích chậm', () => {
+    const opts = { targets: MULTI_TARGETS, activeObjectId: 'cube-2' };
+    const fastFrames: HandFrame[] = [
+      makeFrame(0, [{ pose: 'pinch', x: 0.35, y: 0.5 }], opts),
+      ...seq(16, 4, (i) => [{ pose: 'pinch', x: 0.35 + (i + 1) * 0.03, y: 0.5 }], opts, 16),
+      ...seq(80, 6, () => [{ pose: 'pinch', x: 0.47, y: 0.5 }], opts, 16),
+    ];
+    const slowFrames: HandFrame[] = [
+      makeFrame(0, [{ pose: 'pinch', x: 0.35, y: 0.5 }], opts),
+      ...seq(40, 24, (i) => [{ pose: 'pinch', x: 0.35 + (i + 1) * 0.005, y: 0.5 }], opts, 40),
+      ...seq(1000, 6, () => [{ pose: 'pinch', x: 0.47, y: 0.5 }], opts, 40),
+    ];
+
+    const fastRotates = replay(start(), fastFrames).commands.filter((c) => c.kind === 'rotate');
+    const slowRotates = replay(start(), slowFrames).commands.filter((c) => c.kind === 'rotate');
+
+    expect(
+      [...fastRotates, ...slowRotates].every((r) => Number.isFinite(r.dx) && Number.isFinite(r.dy)),
+    ).toBe(true);
+    const fastSum = fastRotates.reduce((acc, r) => acc + Math.abs(r.dx), 0);
+    const slowSum = slowRotates.reduce((acc, r) => acc + Math.abs(r.dx), 0);
+    expect(slowSum).toBeGreaterThan(0);
+    expect(fastSum).toBeGreaterThan(slowSum * 1.8);
+  });
+
+  it('Smart Axis-Assist: lệch 5° nén trục phụ ~18% (cả ngang và dọc), kéo chéo 45° mở tự do cả 2 trục', () => {
+    const tan5 = Math.tan((5 * Math.PI) / 180);
+    const horiz = axisAssist(1, tan5);
+    expect(horiz.x).toBe(1);
+    expect(horiz.y).toBeCloseTo(0.18 * tan5, 3);
+
+    const vert = axisAssist(tan5, 1);
+    expect(vert.y).toBe(1);
+    expect(vert.x).toBeCloseTo(0.18 * tan5, 3);
+
+    const diag = axisAssist(1, 1);
+    expect(diag).toEqual({ x: 1, y: 1 });
+
+    const opts = { targets: MULTI_TARGETS, activeObjectId: 'cube-2' };
+    const shallowRun = replay(start(), [
+      makeFrame(0, [{ pose: 'pinch', x: 0.35, y: 0.5 }], opts),
+      ...seq(
+        40,
+        7,
+        (i) => [{ pose: 'pinch', x: 0.35 + (i + 1) * 0.02, y: 0.5 + (i + 1) * 0.02 * tan5 }],
+        opts,
+      ),
+    ]);
+    const shallowRot = shallowRun.commands.filter((c) => c.kind === 'rotate');
+    const shallowDx = shallowRot.reduce((acc, r) => acc + Math.abs(r.dx), 0);
+    const shallowDy = shallowRot.reduce((acc, r) => acc + Math.abs(r.dy), 0);
+    expect(shallowDy).toBeGreaterThan(0);
+    expect(shallowDy / shallowDx).toBeLessThan(0.3 * tan5);
+
+    const diagRun = replay(start(), [
+      makeFrame(0, [{ pose: 'pinch', x: 0.35, y: 0.5 }], opts),
+      ...seq(
+        40,
+        6,
+        (i) => [{ pose: 'pinch', x: 0.35 + (i + 1) * 0.015, y: 0.5 + (i + 1) * 0.015 }],
+        opts,
+      ),
+    ]);
+    const diagRot = diagRun.commands.filter((c) => c.kind === 'rotate');
+    const diagDx = diagRot.reduce((acc, r) => acc + Math.abs(r.dx), 0);
+    const diagDy = diagRot.reduce((acc, r) => acc + Math.abs(r.dy), 0);
+    expect(diagDy / diagDx).toBeGreaterThan(0.9);
+    expect(diagDy / diagDx).toBeLessThan(1.1);
+  });
+
+  it('edgeOrbitVelocity: tâm trung tính trả 0, vùng biên và vượt bán kính thoải mái tạo vận tốc đúng hướng', () => {
+    expect(EDGE_ZONE_MARGIN).toBe(0.12);
+    expect(edgeOrbitVelocity({ x: 0.5, y: 0.5 }, { x: 0.5, y: 0.5 }, 1)).toEqual({ x: 0, y: 0 });
+    const rightEdge = edgeOrbitVelocity({ x: 0.99, y: 0.5 }, { x: 0.99, y: 0.5 }, 1);
+    expect(rightEdge.x).toBeGreaterThan(0);
+    expect(rightEdge.y).toBeCloseTo(0, 9);
+    const farUp = edgeOrbitVelocity({ x: 0.5, y: 0.2 }, { x: 0.5, y: 0.5 }, 1);
+    expect(farUp.y).toBeLessThan(0);
+  });
+
+  it('Edge-Zone Auto-Orbit: đứng yên sát mép (x = 0.95) phát rotate đều theo dt và dừng ngay khi thả tay / mất tay', () => {
+    const opts = { targets: MULTI_TARGETS, activeObjectId: 'sphere-3' };
+
+    const orbitRun = replay(
+      start(),
+      seq(0, 10, () => [{ pose: 'pinch', x: 0.95, y: 0.5 }], opts, 40),
+    );
+    const rotates = orbitRun.commands.filter((c) => c.kind === 'rotate');
+    expect(rotates.length).toBeGreaterThanOrEqual(8);
+    expect(rotates.every((r) => r.dx > 0 && r.id === 'sphere-3')).toBe(true);
+    expect(orbitRun.state.edgeOrbitActive).toBe(true);
+    const lastFive = rotates.slice(-5);
+    const steadyDx = lastFive[lastFive.length - 1]?.dx ?? 0;
+    for (const cmd of lastFive) {
+      expect(cmd.dx).toBeCloseTo(steadyDx, 6);
+    }
+
+    const halfDt = step(
+      orbitRun.state,
+      makeFrame(380, [{ pose: 'pinch', x: 0.95, y: 0.5 }], opts),
+    );
+    const halfRotate = halfDt.commands.find((c) => c.kind === 'rotate');
+    expect(halfRotate).toBeDefined();
+    expect((halfRotate?.dx ?? 0) / steadyDx).toBeGreaterThanOrEqual(0.49);
+    expect((halfRotate?.dx ?? 0) / steadyDx).toBeLessThanOrEqual(0.51);
+
+    const releaseRun = replay(
+      halfDt.state,
+      seq(420, 5, () => [{ pose: 'open', x: 0.95, y: 0.5 }], opts, 40),
+    );
+    const releaseIdx = releaseRun.commands.findIndex((c) => c.kind === 'release');
+    expect(releaseIdx).toBeGreaterThanOrEqual(0);
+    expect(kinds(releaseRun.commands.slice(releaseIdx + 1))).not.toContain('rotate');
+    expect(kinds(releaseRun.commands)).not.toContain('spin');
+    expect(releaseRun.state.edgeOrbitActive).toBe(false);
+
+    const lostHand = step(orbitRun.state, makeFrame(400, [], opts));
+    expect(kinds(lostHand.commands)).not.toContain('rotate');
+
+    const centerRun = replay(
+      start(),
+      seq(0, 8, () => [{ pose: 'pinch', x: 0.5, y: 0.5 }], opts, 40),
+    );
+    expect(kinds(centerRun.commands)).not.toContain('rotate');
+    expect(centerRun.state.edgeOrbitActive).toBe(false);
   });
 });

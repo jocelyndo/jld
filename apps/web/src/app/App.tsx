@@ -113,7 +113,7 @@ const COLOR_LEGEND: readonly {
   readonly icon: string;
   readonly label: string;
 }[] = [
-  { key: 'point', dot: COLOR_POINT_CYAN, icon: '🔵', label: '1 ngón: Giữ 1,5s chọn & dời' },
+  { key: 'point', dot: COLOR_POINT_CYAN, icon: '🔵', label: '1 ngón: Giữ 0,6s chọn & dời' },
   { key: 'pinch', dot: COLOR_PINCH_PURPLE, icon: '🟣', label: '1 tay chụm: Xoay 360°' },
   { key: 'zoom', dot: COLOR_ZOOM_EMERALD, icon: '🟢', label: '2 tay chụm: Zoom' },
   { key: 'brake', dot: COLOR_BRAKE_RED, icon: '🔴', label: '5 ngón: Phanh' },
@@ -268,7 +268,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   });
 
   const [arMode, setArMode] = useState<ArVisualMode>('off');
-  const [runtime, setRuntime] = useState<TrackerRuntime>('main');
+  const [runtime, setRuntime] = useState<TrackerRuntime>('worker');
   const [actionLock, setActionLock] = useState<ActionLock>('auto');
   const [soundOn, setSoundOn] = useState(true);
   const [vertexLabelsOn, setVertexLabelsOn] = useState(true);
@@ -936,7 +936,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.lineWidth = 2.2;
         ctx.stroke();
 
-        // Vòng tròn tiến độ dwell 1,5s quanh đầu ngón trỏ khi giữ chọn vật thể
+        // Vòng tròn tiến độ dwell 0,6s quanh đầu ngón trỏ khi giữ chọn vật thể
         const clampedDwell = Math.min(1, Math.max(0, dwellProgress));
         if ((gestureKind === 'dwell' || dwellTargetId !== null) && clampedDwell > 0) {
           const dwellRadius = radius + 7;
@@ -1156,7 +1156,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             rtLabel +
             ' (' +
             delegate +
-            ') · 🔵 1 ngón: Giữ 1,5s chọn & dời · 🟣 1 tay chụm: Xoay 360° · 🟢 2 tay chụm: Zoom · 🔴 5 ngón: Phanh',
+            ') · 🔵 1 ngón: Giữ 0,6s chọn & dời · 🟣 1 tay chụm: Xoay 360° · 🟢 2 tay chụm: Zoom · 🔴 5 ngón: Phanh',
         });
         lastHudTick = performance.now();
         scheduleVfc();
@@ -1535,8 +1535,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             </div>
             <hr className="drawer-divider" />
             <p className="privacy-note">
-              🔒 Video xử lý 100% cục bộ trên máy. Mẹo: nếu máy yếu bị tụt FPS khi dùng ⚡ Siêu
-              nhạy, bấm chuyển sang ⚙ Worker 144. Chuột luôn dùng song song bình thường.
+              🔒 Video xử lý 100% cục bộ trên máy. Mặc định ⚙ Worker 144 giữ 3D mượt; cần phản
+              hồi tay tức thì hơn có thể bấm ⚡ Siêu nhạy. Chuột luôn dùng song song bình thường.
             </p>
           </aside>
         ) : null}

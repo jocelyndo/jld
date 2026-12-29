@@ -72,4 +72,5 @@ export interface GestureState {
   readonly sinceMs: number | null;
   readonly dwellProgress?: number;
   readonly dwellTargetId?: ObjectId | null;
+  readonly edgeOrbitActive?: boolean;
 }
