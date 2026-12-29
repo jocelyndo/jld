@@ -2,7 +2,7 @@
 import type { Vec3 } from '@jld/geo-kernel';
 import type { HandFrame } from './types';
 
-export type PoseKind = 'open' | 'fist' | 'pinch' | 'none';
+export type PoseKind = 'point' | 'pinch' | 'fist' | 'open' | 'none';
 export type DetectedHand = HandFrame['hands'][number];
 
 export interface HandMetrics {
@@ -58,10 +58,12 @@ const OPEN_ENTER_FINGERS = 4;
 const OPEN_EXIT_FINGERS = 3;
 const FIST_ENTER_CURLED = 3;
 const FIST_EXIT_CURLED = 2;
+const POINT_MIN_OTHER_CURLED = 2;
+const POINT_MAX_EXTENDED = 2;
 
 const PINCH_ENTER_RATIO = 0.4;
-const PINCH_EXIT_RATIO = 0.56;
-const FINGER_EXTENDED_COS = 0.5;
+const PINCH_EXIT_RATIO = 0.54;
+const FINGER_EXTENDED_COS = 0.48;
 const FINGER_CURLED_COS = 0.34;
 const FINGER_EXTENDED_WRIST_RATIO = 1.03;
 const FINGER_CURLED_WRIST_RATIO = 1.04;
@@ -115,7 +117,14 @@ function computeAverage(landmarks: readonly Vec3[], indices: readonly number[]):
   return { x: sx / count, y: sy / count, z: sz / count };
 }
 
-/** Phân loại 4 dáng tay chuẩn hóa cỡ tay; nhận nắm đấm ổn định ngay cả khi xoay cổ tay che 1 khớp. */
+/**
+ * Phân loại 5 dáng tay tách bạch tuyệt đối theo tỷ lệ cỡ tay + hysteresis:
+ * - fist: nắm đấm kín (chống che 1 khớp khi xoay cổ tay)
+ * - pinch: chụm Cái + Trỏ vươn ra ngoài lòng bàn tay
+ * - point: chỉ thẳng 1 ngón trỏ (2–3 ngón còn lại gập)
+ * - open: xòe thẳng đủ 5 ngón
+ * - none: trạng thái trung gian nghỉ
+ */
 export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): HandMetrics | null {
   const { landmarks } = hand;
   if (landmarks.length < MIN_LANDMARK_COUNT) {
@@ -148,11 +157,18 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
 
   let extendedFingerCount = 0;
   let curledFingerCount = 0;
+  let indexExtended = false;
+  let otherCurledCount = 0;
   let sumTipToPalm = 0;
-  for (const [mcpIdx, pipIdx, tipIdx] of FINGER_CHAINS) {
-    const mcp = landmarks[mcpIdx];
-    const pip = landmarks[pipIdx];
-    const tip = landmarks[tipIdx];
+
+  for (let i = 0; i < FINGER_CHAINS.length; i += 1) {
+    const chain = FINGER_CHAINS[i];
+    if (!chain) {
+      continue;
+    }
+    const mcp = landmarks[chain[0]];
+    const pip = landmarks[chain[1]];
+    const tip = landmarks[chain[2]];
     if (!isFiniteVec3(mcp) || !isFiniteVec3(pip) || !isFiniteVec3(tip)) {
       return null;
     }
@@ -161,11 +177,21 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     const jointCos = computeJointCos(mcp, pip, tip);
     sumTipToPalm += distance3d(tip, palmCenter);
 
-    if (jointCos >= FINGER_EXTENDED_COS && tipDist > pipDist * FINGER_EXTENDED_WRIST_RATIO) {
+    const isExt =
+      jointCos >= FINGER_EXTENDED_COS && tipDist > pipDist * FINGER_EXTENDED_WRIST_RATIO;
+    const isCurl = jointCos <= FINGER_CURLED_COS || tipDist <= pipDist * FINGER_CURLED_WRIST_RATIO;
+
+    if (isExt) {
       extendedFingerCount += 1;
+      if (i === 0) {
+        indexExtended = true;
+      }
     }
-    if (jointCos <= FINGER_CURLED_COS || tipDist <= pipDist * FINGER_CURLED_WRIST_RATIO) {
+    if (isCurl) {
       curledFingerCount += 1;
+      if (i > 0) {
+        otherCurledCount += 1;
+      }
     }
   }
 
@@ -184,21 +210,25 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
   const fistMeanTipLimit = wasFist ? FIST_EXIT_MEAN_TIP_RATIO : FIST_ENTER_MEAN_TIP_RATIO;
   const openFingerLimit = wasOpen ? OPEN_EXIT_FINGERS : OPEN_ENTER_FINGERS;
 
-  // Nắm đấm: đầu ngón trỏ thu sát lòng bàn tay + trung bình 4 đầu ngón ôm gần tâm lòng bàn tay.
-  // Bất biến tốt khi xoay cổ tay làm che khuất 1 khớp ngón út/nhẫn.
   const isFist =
     curledFingerCount >= fistCurledLimit &&
     indexReachRatio < fistReachLimit &&
     meanTipToPalmRatio <= fistMeanTipLimit &&
     (!wasPinch || indexReachRatio < FIST_ENTER_REACH_RATIO);
 
-  // Chụm cái+trỏ: hai đầu ngón chạm nhau (vươn ra ngoài lòng bàn tay nên tách tuyệt đối với nắm đấm).
   const isPinch = !isFist && pinchRatio <= pinchLimit;
 
-  // Xòe 5 ngón: ngón duỗi mở rõ ràng.
+  const isPoint =
+    !isFist &&
+    !isPinch &&
+    indexExtended &&
+    otherCurledCount >= POINT_MIN_OTHER_CURLED &&
+    extendedFingerCount <= POINT_MAX_EXTENDED;
+
   const isOpen =
     !isFist &&
     !isPinch &&
+    !isPoint &&
     extendedFingerCount >= openFingerLimit &&
     thumbExtended &&
     pinchRatio > PINCH_ENTER_RATIO;
@@ -208,6 +238,8 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     pose = 'fist';
   } else if (isPinch) {
     pose = 'pinch';
+  } else if (isPoint) {
+    pose = 'point';
   } else if (isOpen) {
     pose = 'open';
   }
@@ -228,8 +260,7 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     curledFingerCount,
     thumbExtended,
     pose,
-    spread:
-      pose === 'open' && extendedFingerCount >= (wasOpen ? OPEN_EXIT_FINGERS : OPEN_ENTER_FINGERS),
+    spread: pose === 'open' && extendedFingerCount >= openFingerLimit,
   };
 }
 

@@ -30,6 +30,7 @@ export interface HoloSceneViewport {
   readonly pickAtClientPoint: (clientX: number, clientY: number) => ObjectId | null;
   readonly setPointerHint: (point: ScreenPoint | null) => void;
   readonly setStudioFloorVisible: (visible: boolean) => void;
+  readonly setFrameHook: (hook: ((nowMs: number) => void) | null) => void;
   readonly getProjectedTargets: () => readonly SceneTarget[];
   readonly getSnapshot: () => SceneSnapshot;
   readonly getActiveScreenCenter: () => ScreenPoint | null;
@@ -49,29 +50,30 @@ const FLOOR_Y = -1.78;
 
 const DEFAULT_ROT_X = 0.34;
 const DEFAULT_ROT_Y = -0.58;
-const ROTATE_GAIN_RAD = 5.4;
-const SPIN_GAIN_RAD_S = 3.4;
+const ROTATE_GAIN_RAD = 5.6;
+const SPIN_GAIN_RAD_S = 3.5;
 const MAX_SPIN_RAD_S = 9.5;
 const SPIN_DAMPING = 1.1;
 const SPIN_STOP_EPSILON = 0.015;
 
-const POS_DAMPING = 28;
-const ROT_DAMPING = 30;
-const SCALE_DAMPING = 22;
-const PULSE_DECAY_RATE = 10;
-const GRAB_SCALE_BOOST = 0.065;
+// Độ bám cực nhạy theo thời gian thực (đạt ~95% trong < 50ms ở 60–144 FPS, không trễ tay).
+const POS_DAMPING = 55;
+const ROT_DAMPING = 55;
+const SCALE_DAMPING = 34;
+const PULSE_DECAY_RATE = 12;
+const GRAB_SCALE_BOOST = 0.06;
 const PROXIMITY_RADIUS = 0.32;
 
-const SLIDE_DAMPING = 2.5;
+const SLIDE_DAMPING = 2.4;
 const SLIDE_STOP_EPSILON = 0.02;
-const FLICK_VELOCITY_GAIN = 5.6;
+const FLICK_VELOCITY_GAIN = 5.8;
 const MAX_SLIDE_SPEED = 11.5;
 const BOUNDARY_BOUNCE = 0.45;
 const BOUNDARY_MARGIN = 0.62;
 
 const MIN_SCALE = 0.42;
 const MAX_SCALE = 2.5;
-const MAGNETIC_BASE_RADIUS = 0.145;
+const MAGNETIC_BASE_RADIUS = 0.15;
 const MAX_DT_SEC = 0.05;
 const FPS_WINDOW_MS = 400;
 
@@ -97,14 +99,14 @@ const SHAPE_LABELS: Readonly<Record<ShapeKind, string>> = {
 const THEME_PALETTE = {
   dark: {
     edgeIdle: 0xcbd8f5,
-    edgeHover: 0x4cc9f0,
-    edgeActive: 0x5bd68a,
+    edgeHover: 0x38bdf8,
+    edgeActive: 0x34d399,
     edgeGrab: 0xffc857,
     faceIdle: 0x3b82f6,
-    faceActive: 0x4cc9f0,
+    faceActive: 0x38bdf8,
     faceGrab: 0xffc857,
-    ringActive: 0x5bd68a,
-    ringHover: 0x4cc9f0,
+    ringActive: 0x34d399,
+    ringHover: 0x38bdf8,
     ringGrab: 0xffc857,
     gridMain: 0x2a3f63,
     gridSub: 0x18253d,
@@ -253,7 +255,7 @@ function buildShapeGeometry(kind: ShapeKind): THREE.BufferGeometry {
   return new THREE.OctahedronGeometry(0.82, 0);
 }
 
-/** Không gian đa vật thể 3D Hologram có bóng sàn động, bám cầm 1:1, hào quang tiếp cận và giảm chấn 144 FPS. */
+/** Không gian đa vật thể 3D Hologram có 1 vòng rAF duy nhất (frameHook đồng bộ overlay 0 lệch pha). */
 export function createHoloScene(
   container: HTMLElement,
   initialTheme: ViewportTheme,
@@ -279,12 +281,13 @@ export function createHoloScene(
   const ambientLight = new THREE.AmbientLight(0xffffff, 0.94);
   const keyLight = new THREE.DirectionalLight(0xffffff, 0.84);
   keyLight.position.set(4, 6.5, 5);
-  const rimLight = new THREE.DirectionalLight(0x4cc9f0, 0.48);
+  const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.48);
   rimLight.position.set(-4, -2, -3);
   scene.add(ambientLight, keyLight, rimLight);
 
   let theme: ViewportTheme = initialTheme;
   let floorVisible = true;
+  let frameHook: ((nowMs: number) => void) | null = null;
   let floorGrid = new THREE.GridHelper(
     14,
     24,
@@ -400,7 +403,6 @@ export function createHoloScene(
       entity.badgeSprite.visible = false;
     }
 
-    // Bóng đổ sàn mềm biến thiên theo độ cao vật thể -> cảm giác chiều sâu & trọng lượng thật
     const heightAboveFloor = Math.max(0.1, entity.position.y - FLOOR_Y);
     const shadowScale = Math.max(0.45, (1.35 - heightAboveFloor * 0.22) * entity.scale);
     const shadowOpacity = Math.max(0.12, Math.min(0.68, 0.72 - heightAboveFloor * 0.18));
@@ -484,7 +486,6 @@ export function createHoloScene(
     ringMesh.position.y = -0.92;
     root.add(ringMesh);
 
-    // Điểm neo 3D sáng trên bề mặt ngay chỗ tay chạm vào hình
     const orbGeom = new THREE.SphereGeometry(0.085, 16, 16);
     geometries.push(orbGeom);
     const contactOrbMaterial = new THREE.MeshBasicMaterial({
@@ -509,7 +510,7 @@ export function createHoloScene(
     shadowMesh.rotation.x = -Math.PI / 2;
     scene.add(shadowMesh);
 
-    const badgeTexture = createBadgeTexture(label, pal.badgeText, pal.badgeBg, '#4CC9F0');
+    const badgeTexture = createBadgeTexture(label, pal.badgeText, pal.badgeBg, '#38BDF8');
     const badgeMaterial = new THREE.SpriteMaterial({
       map: badgeTexture,
       depthTest: false,
@@ -669,6 +670,9 @@ export function createHoloScene(
     }
     rafId = requestAnimationFrame(tick);
 
+    // Chạy hook nhận tay & vẽ khung tay trong CÙNG 1 vòng rAF duy nhất để đồng bộ 0 độ trễ pha.
+    frameHook?.(nowMs);
+
     const dt = Math.min(MAX_DT_SEC, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
     lastFrameMs = nowMs;
 
@@ -739,7 +743,6 @@ export function createHoloScene(
         entity.scale * (1 + (reduceMotion ? 0 : entity.grabPulse * GRAB_SCALE_BOOST));
       entity.root.scale.setScalar(visualScale);
 
-      // Tính hào quang tiếp cận theo khoảng cách từ con trỏ tay tới tâm chiếu hình
       if (pointerHint) {
         projVec.copy(entity.position).project(camera);
         const sx = (projVec.x + 1) / 2;
@@ -780,6 +783,10 @@ export function createHoloScene(
     setStudioFloorVisible(visible: boolean): void {
       floorVisible = visible;
       floorGrid.visible = visible;
+    },
+
+    setFrameHook(hook: ((nowMs: number) => void) | null): void {
+      frameHook = hook;
     },
 
     pickAtClientPoint(clientX: number, clientY: number): ObjectId | null {
@@ -848,7 +855,6 @@ export function createHoloScene(
               entity.grabOffset.copy(entity.position).sub(worldPt);
               entity.hasGrabAnchor = true;
 
-              // Gắn điểm neo sáng ngay tại chỗ chạm trên bề mặt khối
               ndcVec.set(firstPt.x * 2 - 1, 1 - firstPt.y * 2);
               raycaster.setFromCamera(ndcVec, camera);
               const hit = raycaster.intersectObject(entity.hitMesh, false)[0];
@@ -968,7 +974,7 @@ export function createHoloScene(
           entity.label,
           pal.badgeText,
           pal.badgeBg,
-          theme === 'dark' ? '#4CC9F0' : '#0B6E99',
+          theme === 'dark' ? '#38BDF8' : '#0B6E99',
         );
         entity.badgeMaterial.needsUpdate = true;
       }
@@ -985,6 +991,7 @@ export function createHoloScene(
 
     dispose(): void {
       dead = true;
+      frameHook = null;
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       for (const entity of entities) {

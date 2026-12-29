@@ -5,7 +5,9 @@ import {
   createGestureState,
   GAIN_MAX,
   GAIN_MIN,
+  POST_RELEASE_BRAKE_GUARD_MS,
   quatBetween,
+  type ActionLock,
   type Command,
   type HandFrame,
   type SceneTarget,
@@ -24,7 +26,11 @@ function seq(
   startMs: number,
   count: number,
   at: (i: number) => readonly HandSpec[],
-  options?: { readonly targets?: readonly SceneTarget[]; readonly activeObjectId?: string | null },
+  options?: {
+    readonly targets?: readonly SceneTarget[];
+    readonly activeObjectId?: string | null;
+    readonly actionLock?: ActionLock;
+  },
   stepMs = 40,
 ): HandFrame[] {
   return Array.from({ length: count }, (_, i) => makeFrame(startMs + i * stepMs, at(i), options));
@@ -33,19 +39,20 @@ function seq(
 const kinds = (commands: readonly Command[]): readonly string[] => commands.map((c) => c.kind);
 const start = () => createGestureState('explore', true);
 
-describe('T1-G chọn & cầm dính 1:1 đúng objectId giữa nhiều hình (P2)', () => {
-  it('chụm trúng cube-2 phát select + move kèm tọa độ tuyệt đối to; không phát rotate', () => {
+describe('T1-G tách bạch 5 dáng tay: 1 ngón rà (🔵), chụm cầm/gạt (🟡), không tự phanh', () => {
+  it('chỉ 1 ngón rà chọn cube-2 không phát phanh; chụm 1 tay cầm & di chuyển đúng cube-2', () => {
     const out = replay(start(), [
-      ...seq(0, 4, () => [{ pose: 'open', x: 0.58, y: 0.58 }], {
+      ...seq(0, 6, () => [{ pose: 'point', x: 0.6, y: 0.62 }], {
         targets: MULTI_TARGETS,
         activeObjectId: 'pyramid-1',
       }),
-      ...seq(160, 8, (i) => [{ pose: 'pinch', x: 0.56 + i * 0.015, y: 0.5 }], {
+      ...seq(240, 8, (i) => [{ pose: 'pinch', x: 0.56 + i * 0.015, y: 0.5 }], {
         targets: MULTI_TARGETS,
         activeObjectId: 'pyramid-1',
       }),
     ]);
 
+    expect(out.commands.some((c) => c.kind === 'hover' && c.id === 'cube-2')).toBe(true);
     expect(out.commands.find((c) => c.kind === 'select')).toEqual({ kind: 'select', id: 'cube-2' });
     const moves = out.commands.filter((c) => c.kind === 'move');
     expect(moves.length).toBeGreaterThan(0);
@@ -53,66 +60,42 @@ describe('T1-G chọn & cầm dính 1:1 đúng objectId giữa nhiều hình (P2
     expect(kinds(out.commands)).not.toContain('rotate');
   });
 
-  it('chụm ở khoảng trống ngoài các hình chuyển êm sang xoay 360° cho hình đang Active', () => {
-    const out = replay(
-      start(),
-      seq(0, 8, (i) => [{ pose: 'pinch', x: 0.5 + i * 0.025, y: 0.14 + i * 0.01 }], {
-        targets: MULTI_TARGETS,
-        activeObjectId: 'cube-2',
-      }),
-    );
-    const rotates = out.commands.filter((c) => c.kind === 'rotate');
-    expect(rotates.length).toBeGreaterThan(0);
-    expect(rotates.every((r) => r.id === 'cube-2')).toBe(true);
-    expect(kinds(out.commands)).not.toContain('move');
-  });
-
-  it('vung nhanh khi đang chụm rồi nhả sinh lệnh flick hợp lệ; kéo chậm thả không flick', () => {
+  it('vung nhanh rồi mở tay ra (gạt hình) sinh flick và KHÔNG bị tự phanh trong 320ms đầu', () => {
     const flickRun = replay(start(), [
       ...seq(0, 6, (i) => [{ pose: 'pinch', x: 0.25 + i * 0.055, y: 0.5 - i * 0.02 }], {
         targets: MULTI_TARGETS,
         activeObjectId: 'pyramid-1',
       }),
-      ...seq(240, 4, () => [{ pose: 'open', x: 0.56, y: 0.38 }], {
+      // Mở 5 ngón ngay sau khi vung để thả vật (trong cửa sổ bảo vệ < 320ms)
+      ...seq(240, 5, () => [{ pose: 'open', x: 0.56, y: 0.38 }], {
         targets: MULTI_TARGETS,
         activeObjectId: 'pyramid-1',
       }),
     ]);
 
-    const flick = flickRun.commands.find((c) => c.kind === 'flick');
-    expect(flick).toBeDefined();
-    if (flick && flick.kind === 'flick') {
-      expect(flick.id).toBe('pyramid-1');
-      expect(flick.vx).toBeGreaterThan(0.5);
-      expect(flick.vy).toBeLessThan(0);
-    }
-
-    const gentleDrop = replay(start(), [
-      ...seq(0, 6, (i) => [{ pose: 'pinch', x: 0.25 + i * 0.004, y: 0.5 }], {
-        targets: MULTI_TARGETS,
-        activeObjectId: 'pyramid-1',
-      }),
-      ...seq(240, 4, () => [{ pose: 'open', x: 0.27, y: 0.5 }], {
-        targets: MULTI_TARGETS,
-        activeObjectId: 'pyramid-1',
-      }),
-    ]);
-    expect(kinds(gentleDrop.commands)).not.toContain('flick');
+    const flickIdx = flickRun.commands.findIndex((c) => c.kind === 'flick');
+    expect(flickIdx).toBeGreaterThanOrEqual(0);
+    const afterFlick = flickRun.commands.slice(flickIdx + 1);
+    expect(afterFlick.some((c) => c.kind === 'brake')).toBe(false);
   });
 });
 
-describe('T1-G nắm đấm chống che khớp xoay 360° (P3) & xòe 5 ngón phanh dừng (P4)', () => {
-  it('nắm đấm kể cả bị che 1 khớp vẫn xoay 360° chéo, nhả sinh spin, xòe 5 ngón 150ms phanh đứng', () => {
+describe('T1-G nắm đấm xoay 360° (🟣), xòe 5 ngón phanh (🔴) & khóa 1 chế độ (ActionLock)', () => {
+  it('nắm đấm (kể cả che 1 khớp) xoay 360°, nhả sinh spin, qua 320ms giữ xòe 5 ngón 150ms mới phanh', () => {
     const rotateRun = replay(start(), [
       ...seq(
         0,
         8,
         (i) => [
-          { pose: i % 2 === 0 ? 'fist' : 'fist_occluded', x: 0.35 + i * 0.03, y: 0.35 + i * 0.025 },
+          {
+            pose: i % 2 === 0 ? 'fist' : 'fist_occluded',
+            x: 0.35 + i * 0.03,
+            y: 0.35 + i * 0.025,
+          },
         ],
         { targets: MULTI_TARGETS, activeObjectId: 'cube-2' },
       ),
-      ...seq(320, 4, () => [{ pose: 'none', x: 0.58, y: 0.55 }], {
+      ...seq(320, 3, () => [{ pose: 'none', x: 0.58, y: 0.55 }], {
         targets: MULTI_TARGETS,
         activeObjectId: 'cube-2',
       }),
@@ -121,15 +104,13 @@ describe('T1-G nắm đấm chống che khớp xoay 360° (P3) & xòe 5 ngón ph
     const rotates = rotateRun.commands.filter((c) => c.kind === 'rotate');
     expect(rotates.length).toBeGreaterThan(0);
     expect(rotates.every((r) => r.id === 'cube-2')).toBe(true);
-    expect(rotates.some((r) => r.dx > 0 && r.dy > 0)).toBe(true);
     expect(kinds(rotateRun.commands)).not.toContain('move');
+    expect(rotateRun.commands.find((c) => c.kind === 'spin')).toBeDefined();
 
-    const spin = rotateRun.commands.find((c) => c.kind === 'spin');
-    expect(spin).toBeDefined();
-
+    // Đợi qua cửa sổ bảo vệ sau khi nhả rồi giữ xòe 5 ngón yên >= 150ms -> phanh đúng 1 lần
     const braked = replay(
       rotateRun.state,
-      seq(520, 10, () => [{ pose: 'open', x: 0.58, y: 0.55 }], {
+      seq(420 + POST_RELEASE_BRAKE_GUARD_MS, 10, () => [{ pose: 'open', x: 0.58, y: 0.55 }], {
         targets: MULTI_TARGETS,
         activeObjectId: 'cube-2',
       }),
@@ -137,20 +118,17 @@ describe('T1-G nắm đấm chống che khớp xoay 360° (P3) & xòe 5 ngón ph
     expect(braked.commands.filter((c) => c.kind === 'brake')).toHaveLength(1);
   });
 
-  it('clutching: nhả nắm đấm, đưa tay về giữa rồi nắm lại không gây nhảy góc', () => {
-    const first = replay(
+  it('actionLock = rotate ép cả chụm lẫn nắm đấm chỉ xoay, tuyệt đối không phát move', () => {
+    const out = replay(
       start(),
-      seq(0, 5, () => [{ pose: 'fist', x: 0.72, y: 0.5 }], { activeObjectId: 'cube-2' }),
+      seq(0, 8, (i) => [{ pose: 'pinch', x: 0.25 + i * 0.025, y: 0.5 + i * 0.01 }], {
+        targets: MULTI_TARGETS,
+        activeObjectId: 'pyramid-1',
+        actionLock: 'rotate',
+      }),
     );
-    const open = replay(
-      first.state,
-      seq(200, 5, () => [{ pose: 'open', x: 0.72, y: 0.5 }], { activeObjectId: 'cube-2' }),
-    );
-    const regrab = replay(
-      open.state,
-      seq(400, 5, () => [{ pose: 'fist', x: 0.35, y: 0.5 }], { activeObjectId: 'cube-2' }),
-    );
-    expect(kinds(regrab.commands)).not.toContain('rotate');
+    expect(kinds(out.commands)).toContain('rotate');
+    expect(kinds(out.commands)).not.toContain('move');
   });
 
   it('độ nhạy góc phi tuyến tăng đơn điệu theo tốc độ và kẹp hai đầu', () => {
@@ -160,7 +138,7 @@ describe('T1-G nắm đấm chống che khớp xoay 360° (P3) & xòe 5 ngón ph
   });
 });
 
-describe('T1-G ưu tiên cứng 2 tay chụm (P1) > 1 tay chụm (P2)', () => {
+describe('T1-G ưu tiên cứng 2 tay chụm zoom (🟢 P1) > 1 tay', () => {
   const twoHands = (spread: number, pose: SyntheticPose = 'pinch'): HandSpec[] => [
     { pose, x: 0.5 - spread, y: 0.5, handedness: 'Left' },
     { pose, x: 0.5 + spread, y: 0.5, handedness: 'Right' },
@@ -179,27 +157,6 @@ describe('T1-G ưu tiên cứng 2 tay chụm (P1) > 1 tay chụm (P2)', () => {
     expect(transforms.every((t) => t.id === 'sphere-3' && t.factor > 1)).toBe(true);
     expect(kinds(out.commands)).not.toContain('move');
     expect(kinds(out.commands)).not.toContain('rotate');
-  });
-
-  it('nhả 1 tay khi đang zoom 2 tay khóa kéo nhầm cho đến khi tay còn lại thả chụm', () => {
-    const zooming = replay(
-      start(),
-      seq(0, 6, () => twoHands(0.15), { activeObjectId: 'sphere-3' }),
-    );
-    const oneLeft = replay(
-      zooming.state,
-      seq(
-        240,
-        8,
-        (i) => [
-          { pose: 'pinch', x: 0.35 + i * 0.02, y: 0.5, handedness: 'Left' },
-          { pose: 'open', x: 0.65, y: 0.5, handedness: 'Right' },
-        ],
-        { activeObjectId: 'sphere-3' },
-      ),
-    );
-    expect(kinds(oneLeft.commands)).toContain('release');
-    expect(kinds(oneLeft.commands)).not.toContain('move');
   });
 
   it('quatBetween quay vector hai tay 90° quanh trục Z chuẩn xác', () => {

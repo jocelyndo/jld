@@ -22,15 +22,10 @@ export interface SceneTarget {
   readonly radius: number;
 }
 
+export type ActionLock = 'auto' | 'move' | 'rotate' | 'zoom';
+
 export type HoloGestureKind =
-  | 'idle'
-  | 'hover'
-  | 'grab_move'
-  | 'flick'
-  | 'fist_rotate'
-  | 'pinch_rotate'
-  | 'two_hand_zoom'
-  | 'brake';
+  'idle' | 'hover' | 'grab_move' | 'flick' | 'fist_rotate' | 'two_hand_zoom' | 'brake';
 
 export type Command =
   | { kind: 'hover'; id: ObjectId | null; point: ScreenPoint | null }
@@ -58,6 +53,7 @@ export interface HandFrame {
   }[];
   readonly targets?: readonly SceneTarget[];
   readonly activeObjectId?: ObjectId | null;
+  readonly actionLock?: ActionLock;
 }
 
 export type GestureMode = 'explore' | 'construct' | 'cut_unfold' | 'play';

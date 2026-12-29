@@ -2,6 +2,7 @@
 import type { Vec3 } from '../../packages/geo-kernel/src/index';
 import {
   step,
+  type ActionLock,
   type Command,
   type GestureMachineState,
   type HandFrame,
@@ -10,7 +11,7 @@ import {
 } from '../../packages/gesture-engine/src/index';
 
 export type SyntheticPose =
-  'open' | 'open_tilted' | 'fist' | 'fist_occluded' | 'pinch' | 'pinch_curled' | 'none';
+  'point' | 'open' | 'open_tilted' | 'fist' | 'fist_occluded' | 'pinch' | 'pinch_curled' | 'none';
 
 export function makeHandLandmarks(
   pose: SyntheticPose,
@@ -61,6 +62,21 @@ export function makeHandLandmarks(
     set(18, 0.56, -0.12, -0.25);
     set(19, 0.57, -0.22, -0.42);
     set(20, 0.58, -0.32, -0.58);
+  } else if (pose === 'point') {
+    // Chỉ 1 ngón trỏ thẳng, 3 ngón giữa–nhẫn–út gập sát
+    set(4, -0.1, 0.4);
+    set(6, -0.4, -0.45);
+    set(7, -0.42, -0.75);
+    set(8, -0.45, -1.05);
+    set(10, 0, -0.22);
+    set(11, 0, 0.15);
+    set(12, 0, 0.35);
+    set(14, 0.3, -0.18);
+    set(15, 0.25, 0.15);
+    set(16, 0.22, 0.36);
+    set(18, 0.52, -0.05);
+    set(19, 0.46, 0.2);
+    set(20, 0.42, 0.4);
   } else if (pose === 'fist') {
     set(4, -0.15, 0.3);
     set(6, -0.35, -0.2);
@@ -76,7 +92,6 @@ export function makeHandLandmarks(
     set(19, 0.46, 0.2);
     set(20, 0.42, 0.4);
   } else if (pose === 'fist_occluded') {
-    // Nắm đấm khi xoay cổ tay làm ngón út hơi bị ước lượng lệch ra ngoài (che khớp thực tế)
     set(4, -0.15, 0.3);
     set(6, -0.35, -0.2);
     set(7, -0.3, 0.15);
@@ -119,16 +134,17 @@ export function makeHandLandmarks(
     set(19, 0.46, 0.2);
     set(20, 0.42, 0.4);
   } else {
-    set(4, -0.1, 0.4);
+    // Dáng trung gian nghỉ (3 ngón mở lửng, ngón cái khép)
+    set(4, 0.2, 0.35);
     set(6, -0.4, -0.45);
     set(7, -0.42, -0.75);
     set(8, -0.45, -1.05);
-    set(10, 0, -0.22);
-    set(11, 0, 0.15);
-    set(12, 0, 0.35);
-    set(14, 0.3, -0.18);
-    set(15, 0.25, 0.15);
-    set(16, 0.22, 0.36);
+    set(10, 0, -0.55);
+    set(11, 0, -0.85);
+    set(12, 0, -1.15);
+    set(14, 0.32, -0.45);
+    set(15, 0.34, -0.75);
+    set(16, 0.36, -1.05);
     set(18, 0.52, -0.05);
     set(19, 0.46, 0.2);
     set(20, 0.42, 0.4);
@@ -149,6 +165,7 @@ export function makeFrame(
   options?: {
     readonly targets?: readonly SceneTarget[];
     readonly activeObjectId?: ObjectId | null;
+    readonly actionLock?: ActionLock;
   },
 ): HandFrame {
   return {
@@ -159,6 +176,7 @@ export function makeFrame(
     })),
     targets: options?.targets,
     activeObjectId: options?.activeObjectId,
+    actionLock: options?.actionLock,
   };
 }
 
