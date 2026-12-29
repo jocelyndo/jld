@@ -11,7 +11,13 @@ import {
 } from '../../packages/gesture-engine/src/index';
 
 export type SyntheticPose =
-  'point' | 'open' | 'open_tilted' | 'fist' | 'fist_occluded' | 'pinch' | 'pinch_curled' | 'none';
+  | 'point'
+  | 'open'
+  | 'open_tilted'
+  | 'pinch'
+  | 'pinch_curled'
+  | 'pinch_cluster'
+  | 'none';
 
 export function makeHandLandmarks(
   pose: SyntheticPose,
@@ -77,34 +83,6 @@ export function makeHandLandmarks(
     set(18, 0.52, -0.05);
     set(19, 0.46, 0.2);
     set(20, 0.42, 0.4);
-  } else if (pose === 'fist') {
-    set(4, -0.15, 0.3);
-    set(6, -0.35, -0.2);
-    set(7, -0.3, 0.15);
-    set(8, -0.22, 0.32);
-    set(10, 0, -0.22);
-    set(11, 0, 0.15);
-    set(12, 0, 0.35);
-    set(14, 0.3, -0.18);
-    set(15, 0.25, 0.15);
-    set(16, 0.22, 0.36);
-    set(18, 0.52, -0.05);
-    set(19, 0.46, 0.2);
-    set(20, 0.42, 0.4);
-  } else if (pose === 'fist_occluded') {
-    set(4, -0.15, 0.3);
-    set(6, -0.35, -0.2);
-    set(7, -0.3, 0.15);
-    set(8, -0.22, 0.32);
-    set(10, 0, -0.22);
-    set(11, 0, 0.15);
-    set(12, 0, 0.35);
-    set(14, 0.3, -0.18);
-    set(15, 0.25, 0.15);
-    set(16, 0.22, 0.36);
-    set(18, 0.58, -0.1);
-    set(19, 0.62, -0.22);
-    set(20, 0.65, -0.35);
   } else if (pose === 'pinch') {
     set(4, -0.3, -0.45);
     set(6, -0.38, -0.35);
@@ -133,6 +111,21 @@ export function makeHandLandmarks(
     set(18, 0.52, -0.05);
     set(19, 0.46, 0.2);
     set(20, 0.42, 0.4);
+  } else if (pose === 'pinch_cluster') {
+    // Chụm cụm 5 đầu ngón: khoảng cách Cái–Trỏ > 0.42 nhưng độ tụ cụm 5 ngón <= 0.42
+    set(4, -0.26, -0.28);
+    set(6, -0.32, -0.22);
+    set(7, -0.08, -0.38);
+    set(8, 0.16, -0.46);
+    set(10, 0, -0.28);
+    set(11, 0.04, -0.42);
+    set(12, 0.08, -0.52);
+    set(14, 0.22, -0.24);
+    set(15, 0.1, -0.38);
+    set(16, -0.02, -0.48);
+    set(18, 0.38, -0.15);
+    set(19, 0.12, -0.28);
+    set(20, -0.1, -0.38);
   } else {
     // Dáng trung gian nghỉ (3 ngón mở lửng, ngón cái khép)
     set(4, 0.2, 0.35);

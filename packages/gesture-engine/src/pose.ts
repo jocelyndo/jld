@@ -2,7 +2,7 @@
 import type { Vec3 } from '@jld/geo-kernel';
 import type { HandFrame } from './types';
 
-export type PoseKind = 'point' | 'pinch' | 'fist' | 'open' | 'none';
+export type PoseKind = 'point' | 'pinch' | 'open' | 'none';
 export type DetectedHand = HandFrame['hands'][number];
 
 export interface HandMetrics {
@@ -12,6 +12,7 @@ export interface HandMetrics {
   readonly indexTip: Vec3;
   readonly palmScale: number;
   readonly pinchRatio: number;
+  readonly clusterSpreadRatio: number;
   readonly meanTipToPalmRatio: number;
   readonly extendedFingerCount: number;
   readonly curledFingerCount: number;
@@ -47,6 +48,14 @@ const PALM_LANDMARK_INDICES: readonly number[] = [
   PINKY_MCP_IDX,
 ];
 
+const FIVE_TIP_INDICES: readonly number[] = [
+  THUMB_TIP_IDX,
+  INDEX_TIP_IDX,
+  MIDDLE_TIP_IDX,
+  RING_TIP_IDX,
+  PINKY_TIP_IDX,
+];
+
 const FINGER_CHAINS: readonly (readonly [number, number, number])[] = [
   [INDEX_MCP_IDX, INDEX_PIP_IDX, INDEX_TIP_IDX],
   [MIDDLE_MCP_IDX, MIDDLE_PIP_IDX, MIDDLE_TIP_IDX],
@@ -56,23 +65,19 @@ const FINGER_CHAINS: readonly (readonly [number, number, number])[] = [
 
 const OPEN_ENTER_FINGERS = 4;
 const OPEN_EXIT_FINGERS = 3;
-const FIST_ENTER_CURLED = 3;
-const FIST_EXIT_CURLED = 2;
 const POINT_MIN_OTHER_CURLED = 2;
 const POINT_MAX_EXTENDED = 2;
 
-const PINCH_ENTER_RATIO = 0.4;
-const PINCH_EXIT_RATIO = 0.54;
-const PINCH_ENTER_MIN_REACH_RATIO = 1.12;
-const PINCH_EXIT_MIN_REACH_RATIO = 1.0;
+const PINCH_ENTER_RATIO = 0.42;
+const PINCH_EXIT_RATIO = 0.56;
+const CLUSTER_PINCH_ENTER_RATIO = 0.42;
+const CLUSTER_PINCH_EXIT_RATIO = 0.54;
+const CLUSTER_THUMB_ENTER_RATIO = 0.52;
+const CLUSTER_THUMB_EXIT_RATIO = 0.65;
 const FINGER_EXTENDED_COS = 0.48;
 const FINGER_CURLED_COS = 0.34;
 const FINGER_EXTENDED_WRIST_RATIO = 1.03;
 const FINGER_CURLED_WRIST_RATIO = 1.04;
-const FIST_ENTER_REACH_RATIO = 1.24;
-const FIST_EXIT_REACH_RATIO = 1.4;
-const FIST_ENTER_MEAN_TIP_RATIO = 0.98;
-const FIST_EXIT_MEAN_TIP_RATIO = 1.15;
 const THUMB_EXTENDED_RATIO = 0.62;
 const MIN_ASPECT_RATIO = 0.1;
 const MAX_ASPECT_RATIO = 10;
@@ -136,9 +141,8 @@ function computeAverage(landmarks: readonly Vec3[], indices: readonly number[]):
 }
 
 /**
- * Phân loại 5 dáng tay tách bạch tuyệt đối theo tỷ lệ cỡ tay + hysteresis:
- * - fist: nắm đấm kín (chống che 1 khớp khi xoay cổ tay)
- * - pinch: chụm Cái + Trỏ vươn ra ngoài lòng bàn tay
+ * Phân loại 4 dáng tay tách bạch theo tỷ lệ cỡ tay trong không gian đẳng hướng + hysteresis:
+ * - pinch: chụm 2 ngón (Cái–Trỏ) HOẶC chụm cụm 5 đầu ngón 1 tay
  * - point: chỉ thẳng 1 ngón trỏ (2–3 ngón còn lại gập)
  * - open: xòe thẳng đủ 5 ngón
  * - none: trạng thái trung gian nghỉ
@@ -175,7 +179,8 @@ export function measureHand(
   }
 
   const palmCenter = computeAverage(landmarks, PALM_LANDMARK_INDICES);
-  if (!palmCenter) {
+  const clusterCenter = computeAverage(landmarks, FIVE_TIP_INDICES);
+  if (!palmCenter || !clusterCenter) {
     return null;
   }
 
@@ -219,40 +224,42 @@ export function measureHand(
     }
   }
 
+  let sumClusterDist = 0;
+  for (const idx of FIVE_TIP_INDICES) {
+    const pt = landmarks[idx];
+    if (!isFiniteVec3(pt)) {
+      return null;
+    }
+    sumClusterDist += distance3d(pt, clusterCenter, safeAspect);
+  }
+  const clusterSpreadRatio = sumClusterDist / FIVE_TIP_INDICES.length / palmScale;
+  const thumbToClusterRatio = distance3d(thumbTip, clusterCenter, safeAspect) / palmScale;
+
   const meanTipToPalmRatio = sumTipToPalm / FINGER_CHAINS.length / palmScale;
   const thumbExtended =
     distance3d(thumbTip, pinkyMcp, safeAspect) / palmScale >= THUMB_EXTENDED_RATIO;
   const pinchRatio = distance3d(thumbTip, indexTip, safeAspect) / palmScale;
-  const indexReachRatio = distance3d(wrist, indexTip, safeAspect) / palmScale;
 
-  const wasFist = prevPose === 'fist';
   const wasPinch = prevPose === 'pinch';
   const wasOpen = prevPose === 'open';
 
   const pinchLimit = wasPinch ? PINCH_EXIT_RATIO : PINCH_ENTER_RATIO;
-  const pinchMinReach = wasPinch ? PINCH_EXIT_MIN_REACH_RATIO : PINCH_ENTER_MIN_REACH_RATIO;
-  const fistCurledLimit = wasFist ? FIST_EXIT_CURLED : FIST_ENTER_CURLED;
-  const fistReachLimit = wasFist ? FIST_EXIT_REACH_RATIO : FIST_ENTER_REACH_RATIO;
-  const fistMeanTipLimit = wasFist ? FIST_EXIT_MEAN_TIP_RATIO : FIST_ENTER_MEAN_TIP_RATIO;
+  const clusterSpreadLimit = wasPinch ? CLUSTER_PINCH_EXIT_RATIO : CLUSTER_PINCH_ENTER_RATIO;
+  const clusterThumbLimit = wasPinch ? CLUSTER_THUMB_EXIT_RATIO : CLUSTER_THUMB_ENTER_RATIO;
   const openFingerLimit = wasOpen ? OPEN_EXIT_FINGERS : OPEN_ENTER_FINGERS;
 
-  const isFist =
-    curledFingerCount >= fistCurledLimit &&
-    indexReachRatio < fistReachLimit &&
-    meanTipToPalmRatio <= fistMeanTipLimit &&
-    (!wasPinch || indexReachRatio < FIST_ENTER_REACH_RATIO);
-
-  const isPinch = !isFist && pinchRatio <= pinchLimit && indexReachRatio >= pinchMinReach;
+  const isTwoFingerPinch = pinchRatio <= pinchLimit;
+  const isClusterPinch =
+    clusterSpreadRatio <= clusterSpreadLimit && thumbToClusterRatio <= clusterThumbLimit;
+  const isPinch = isTwoFingerPinch || isClusterPinch;
 
   const isPoint =
-    !isFist &&
     !isPinch &&
     indexExtended &&
     otherCurledCount >= POINT_MIN_OTHER_CURLED &&
     extendedFingerCount <= POINT_MAX_EXTENDED;
 
   const isOpen =
-    !isFist &&
     !isPinch &&
     !isPoint &&
     extendedFingerCount >= openFingerLimit &&
@@ -260,9 +267,7 @@ export function measureHand(
     pinchRatio > PINCH_ENTER_RATIO;
 
   let pose: PoseKind = 'none';
-  if (isFist) {
-    pose = 'fist';
-  } else if (isPinch) {
+  if (isPinch) {
     pose = 'pinch';
   } else if (isPoint) {
     pose = 'point';
@@ -270,17 +275,23 @@ export function measureHand(
     pose = 'open';
   }
 
+  const pinchPoint: Vec3 =
+    isClusterPinch && !isTwoFingerPinch
+      ? clusterCenter
+      : {
+          x: (thumbTip.x + indexTip.x) / 2,
+          y: (thumbTip.y + indexTip.y) / 2,
+          z: (thumbTip.z + indexTip.z) / 2,
+        };
+
   return {
     handedness: hand.handedness,
     palmCenter,
-    pinchPoint: {
-      x: (thumbTip.x + indexTip.x) / 2,
-      y: (thumbTip.y + indexTip.y) / 2,
-      z: (thumbTip.z + indexTip.z) / 2,
-    },
+    pinchPoint,
     indexTip,
     palmScale,
     pinchRatio,
+    clusterSpreadRatio,
     meanTipToPalmRatio,
     extendedFingerCount,
     curledFingerCount,

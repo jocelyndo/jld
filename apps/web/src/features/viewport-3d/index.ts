@@ -30,6 +30,7 @@ export interface HoloSceneViewport {
   readonly pickAtClientPoint: (clientX: number, clientY: number) => ObjectId | null;
   readonly setPointerHint: (point: ScreenPoint | null) => void;
   readonly setStudioFloorVisible: (visible: boolean) => void;
+  readonly setVertexLabelsVisible: (visible: boolean) => void;
   readonly setFrameHook: (hook: ((nowMs: number) => void) | null) => void;
   readonly getProjectedTargets: () => readonly SceneTarget[];
   readonly getSnapshot: () => SceneSnapshot;
@@ -90,10 +91,10 @@ const SPAWN_SLOTS: readonly (readonly [number, number])[] = [
 
 const SHAPE_LABELS: Readonly<Record<ShapeKind, string>> = {
   pyramid: 'Hình chóp S.ABCD',
-  cube: 'Khối lập phương',
-  prism: 'Lăng trụ tam giác',
-  sphere: 'Hình cầu',
-  octahedron: 'Bát diện đều',
+  cube: "Lập phương ABCD.A'B'C'D'",
+  prism: "Lăng trụ ABC.A'B'C'",
+  sphere: 'Hình cầu (O)',
+  octahedron: 'Bát diện P.ABCD.Q',
 };
 
 const THEME_PALETTE = {
@@ -108,6 +109,11 @@ const THEME_PALETTE = {
     ringActive: 0x34d399,
     ringHover: 0x38bdf8,
     ringGrab: 0xffc857,
+    vertexDot: 0xf8fafc,
+    rightAngle: 0xffc857,
+    vertexText: '#F8FAFC',
+    vertexHalo: 'rgba(14, 19, 32, 0.88)',
+    vertexRing: '#38BDF8',
     gridMain: 0x2a3f63,
     gridSub: 0x18253d,
     badgeText: '#EEF2FF',
@@ -124,12 +130,28 @@ const THEME_PALETTE = {
     ringActive: 0x146c3a,
     ringHover: 0x0284c7,
     ringGrab: 0xb45309,
+    vertexDot: 0x0f172a,
+    rightAngle: 0xb45309,
+    vertexText: '#0F172A',
+    vertexHalo: 'rgba(255, 255, 255, 0.94)',
+    vertexRing: '#0284C7',
     gridMain: 0x94a3b8,
     gridSub: 0xdbe4ef,
     badgeText: '#17202E',
     badgeBg: 'rgba(255, 255, 255, 0.94)',
   },
 } as const;
+
+interface VertexSpec {
+  readonly name: string;
+  readonly pos: THREE.Vector3;
+  readonly labelOffset?: THREE.Vector3;
+}
+
+interface VertexLabelEntry {
+  readonly name: string;
+  readonly material: THREE.SpriteMaterial;
+}
 
 interface ShapeEntity {
   readonly id: ObjectId;
@@ -140,6 +162,10 @@ interface ShapeEntity {
   readonly hitMesh: THREE.Mesh;
   readonly faceMaterial: THREE.MeshPhongMaterial;
   readonly edgeMaterial: THREE.LineBasicMaterial;
+  readonly vertexDotMaterial: THREE.MeshBasicMaterial;
+  readonly rightAngleMaterial: THREE.LineBasicMaterial | null;
+  readonly vertexLabelsGroup: THREE.Group;
+  readonly vertexLabels: readonly VertexLabelEntry[];
   readonly ringMesh: THREE.Mesh;
   readonly ringMaterial: THREE.MeshBasicMaterial;
   readonly contactOrb: THREE.Mesh;
@@ -215,18 +241,52 @@ function createBadgeTexture(
   return texture;
 }
 
-function buildPyramidGeometry(): THREE.BufferGeometry {
-  const s = 1.05;
-  const h = s * Math.SQRT2;
-  const y0 = -h * 0.42;
-  const y1 = y0 + h;
-  const half = s / 2;
+function createVertexLabelTexture(
+  name: string,
+  textColor: string,
+  haloColor: string,
+  ringColor: string,
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 128, 128);
+    ctx.beginPath();
+    ctx.arc(64, 64, 48, 0, Math.PI * 2);
+    ctx.fillStyle = haloColor;
+    ctx.fill();
+    ctx.strokeStyle = ringColor;
+    ctx.lineWidth = 4;
+    ctx.stroke();
 
-  const a = new THREE.Vector3(-half, y0, -half);
-  const b = new THREE.Vector3(half, y0, -half);
-  const c = new THREE.Vector3(half, y0, half);
-  const d = new THREE.Vector3(-half, y0, half);
-  const apex = new THREE.Vector3(-half, y1, -half);
+    ctx.fillStyle = textColor;
+    ctx.font =
+      name.length > 1
+        ? '700 54px "Be Vietnam Pro", system-ui, sans-serif'
+        : '700 62px "Be Vietnam Pro", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(name, 64, 66);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  return texture;
+}
+
+const PYRAMID_SIDE = 1.05;
+const PYRAMID_HEIGHT = PYRAMID_SIDE * Math.SQRT2;
+const PYRAMID_Y0 = -PYRAMID_HEIGHT * 0.42;
+const PYRAMID_Y1 = PYRAMID_Y0 + PYRAMID_HEIGHT;
+const PYRAMID_HALF = PYRAMID_SIDE / 2;
+
+function buildPyramidGeometry(): THREE.BufferGeometry {
+  const a = new THREE.Vector3(-PYRAMID_HALF, PYRAMID_Y0, -PYRAMID_HALF);
+  const b = new THREE.Vector3(PYRAMID_HALF, PYRAMID_Y0, -PYRAMID_HALF);
+  const c = new THREE.Vector3(PYRAMID_HALF, PYRAMID_Y0, PYRAMID_HALF);
+  const d = new THREE.Vector3(-PYRAMID_HALF, PYRAMID_Y0, PYRAMID_HALF);
+  const apex = new THREE.Vector3(-PYRAMID_HALF, PYRAMID_Y1, -PYRAMID_HALF);
 
   const verts = [a, b, c, a, c, d, apex, a, b, apex, b, c, apex, c, d, apex, d, a];
   const positions: number[] = [];
@@ -237,6 +297,80 @@ function buildPyramidGeometry(): THREE.BufferGeometry {
   geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geom.computeVertexNormals();
   return geom;
+}
+
+function buildPyramidRightAngleGeometry(): THREE.BufferGeometry {
+  const r = 0.16;
+  const ax = -PYRAMID_HALF;
+  const ay = PYRAMID_Y0;
+  const az = -PYRAMID_HALF;
+  // Hai ký hiệu góc vuông chuẩn SGK tại A: SA ⊥ AB và SA ⊥ AD
+  const pts = [
+    ax, ay + r, az, ax + r, ay + r, az,
+    ax + r, ay + r, az, ax + r, ay, az,
+    ax, ay + r, az, ax, ay + r, az + r,
+    ax, ay + r, az + r, ax, ay, az + r,
+  ];
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  return geom;
+}
+
+function buildShapeVertices(kind: ShapeKind): readonly VertexSpec[] {
+  if (kind === 'pyramid') {
+    return [
+      { name: 'S', pos: new THREE.Vector3(-PYRAMID_HALF, PYRAMID_Y1, -PYRAMID_HALF) },
+      { name: 'A', pos: new THREE.Vector3(-PYRAMID_HALF, PYRAMID_Y0, -PYRAMID_HALF) },
+      { name: 'B', pos: new THREE.Vector3(PYRAMID_HALF, PYRAMID_Y0, -PYRAMID_HALF) },
+      { name: 'C', pos: new THREE.Vector3(PYRAMID_HALF, PYRAMID_Y0, PYRAMID_HALF) },
+      { name: 'D', pos: new THREE.Vector3(-PYRAMID_HALF, PYRAMID_Y0, PYRAMID_HALF) },
+    ];
+  }
+  if (kind === 'cube') {
+    const h = 0.56;
+    return [
+      { name: 'A', pos: new THREE.Vector3(-h, -h, -h) },
+      { name: 'B', pos: new THREE.Vector3(h, -h, -h) },
+      { name: 'C', pos: new THREE.Vector3(h, -h, h) },
+      { name: 'D', pos: new THREE.Vector3(-h, -h, h) },
+      { name: "A'", pos: new THREE.Vector3(-h, h, -h) },
+      { name: "B'", pos: new THREE.Vector3(h, h, -h) },
+      { name: "C'", pos: new THREE.Vector3(h, h, h) },
+      { name: "D'", pos: new THREE.Vector3(-h, h, h) },
+    ];
+  }
+  if (kind === 'prism') {
+    const r = 0.72;
+    const hy = 0.625;
+    const sx = r * Math.sin((Math.PI * 2) / 3);
+    const cz = r * Math.cos((Math.PI * 2) / 3);
+    return [
+      { name: 'A', pos: new THREE.Vector3(-sx, -hy, cz) },
+      { name: 'B', pos: new THREE.Vector3(0, -hy, r) },
+      { name: 'C', pos: new THREE.Vector3(sx, -hy, cz) },
+      { name: "A'", pos: new THREE.Vector3(-sx, hy, cz) },
+      { name: "B'", pos: new THREE.Vector3(0, hy, r) },
+      { name: "C'", pos: new THREE.Vector3(sx, hy, cz) },
+    ];
+  }
+  if (kind === 'sphere') {
+    return [
+      {
+        name: 'O',
+        pos: new THREE.Vector3(0, 0, 0),
+        labelOffset: new THREE.Vector3(0.16, 0.16, 0),
+      },
+    ];
+  }
+  const r = 0.82;
+  return [
+    { name: 'P', pos: new THREE.Vector3(0, r, 0) },
+    { name: 'A', pos: new THREE.Vector3(-r, 0, 0) },
+    { name: 'B', pos: new THREE.Vector3(0, 0, r) },
+    { name: 'C', pos: new THREE.Vector3(r, 0, 0) },
+    { name: 'D', pos: new THREE.Vector3(0, 0, -r) },
+    { name: 'Q', pos: new THREE.Vector3(0, -r, 0) },
+  ];
 }
 
 function buildShapeGeometry(kind: ShapeKind): THREE.BufferGeometry {
@@ -287,6 +421,7 @@ export function createHoloScene(
 
   let theme: ViewportTheme = initialTheme;
   let floorVisible = true;
+  let vertexLabelsVisible = true;
   let frameHook: ((nowMs: number) => void) | null = null;
   let floorGrid = new THREE.GridHelper(
     14,
@@ -299,6 +434,7 @@ export function createHoloScene(
 
   const sharedShadowTexture = createShadowTexture();
   const sharedShadowGeom = new THREE.PlaneGeometry(2.1, 2.1);
+  const sharedVertexDotGeom = new THREE.SphereGeometry(0.036, 12, 12);
 
   let nextSeq = 1;
   let activeId: ObjectId | null = null;
@@ -333,6 +469,11 @@ export function createHoloScene(
   const screenToWorldAtZ0 = (pt: ScreenPoint): THREE.Vector3 => {
     const { halfW, halfH } = getVisibleHalfExtents();
     return new THREE.Vector3((pt.x * 2 - 1) * halfW, (1 - pt.y * 2) * halfH, 0);
+  };
+
+  const screenDeltaToWorld = (dx: number, dy: number): { readonly wx: number; readonly wy: number } => {
+    const { halfW, halfH } = getVisibleHalfExtents();
+    return { wx: dx * (halfW * 2), wy: -dy * (halfH * 2) };
   };
 
   const getSnapshot = (): SceneSnapshot => ({
@@ -471,6 +612,47 @@ export function createHoloScene(
     materials.push(edgeMaterial);
     body.add(new THREE.LineSegments(edgeGeom, edgeMaterial));
 
+    const vertexDotMaterial = new THREE.MeshBasicMaterial({ color: pal.vertexDot });
+    materials.push(vertexDotMaterial);
+    const vertexLabelsGroup = new THREE.Group();
+    vertexLabelsGroup.visible = vertexLabelsVisible;
+    body.add(vertexLabelsGroup);
+
+    const vertexLabels: VertexLabelEntry[] = [];
+    for (const v of buildShapeVertices(kind)) {
+      const dotMesh = new THREE.Mesh(sharedVertexDotGeom, vertexDotMaterial);
+      dotMesh.position.copy(v.pos);
+      body.add(dotMesh);
+
+      const tex = createVertexLabelTexture(v.name, pal.vertexText, pal.vertexHalo, pal.vertexRing);
+      const labelMat = new THREE.SpriteMaterial({
+        map: tex,
+        depthTest: false,
+        transparent: true,
+      });
+      materials.push(labelMat);
+      const sprite = new THREE.Sprite(labelMat);
+      sprite.renderOrder = 10;
+      if (v.labelOffset) {
+        sprite.position.copy(v.pos).add(v.labelOffset);
+      } else {
+        const dir = v.pos.clone().normalize();
+        sprite.position.copy(v.pos).addScaledVector(dir, 0.17);
+      }
+      sprite.scale.set(0.32, 0.32, 1);
+      vertexLabelsGroup.add(sprite);
+      vertexLabels.push({ name: v.name, material: labelMat });
+    }
+
+    let rightAngleMaterial: THREE.LineBasicMaterial | null = null;
+    if (kind === 'pyramid') {
+      const raGeom = buildPyramidRightAngleGeometry();
+      geometries.push(raGeom);
+      rightAngleMaterial = new THREE.LineBasicMaterial({ color: pal.rightAngle });
+      materials.push(rightAngleMaterial);
+      body.add(new THREE.LineSegments(raGeom, rightAngleMaterial));
+    }
+
     const ringGeom = new THREE.RingGeometry(0.78, 0.9, 48);
     geometries.push(ringGeom);
     const ringMaterial = new THREE.MeshBasicMaterial({
@@ -537,6 +719,10 @@ export function createHoloScene(
       hitMesh,
       faceMaterial,
       edgeMaterial,
+      vertexDotMaterial,
+      rightAngleMaterial,
+      vertexLabelsGroup,
+      vertexLabels,
       ringMesh,
       ringMaterial,
       contactOrb,
@@ -573,6 +759,9 @@ export function createHoloScene(
     scene.remove(entity.root);
     scene.remove(entity.shadowMesh);
     entity.badgeMaterial.map?.dispose();
+    for (const v of entity.vertexLabels) {
+      v.material.map?.dispose();
+    }
     for (const g of entity.geometries) {
       g.dispose();
     }
@@ -785,6 +974,13 @@ export function createHoloScene(
       floorGrid.visible = visible;
     },
 
+    setVertexLabelsVisible(visible: boolean): void {
+      vertexLabelsVisible = visible;
+      for (const entity of entities) {
+        entity.vertexLabelsGroup.visible = visible;
+      }
+    },
+
     setFrameHook(hook: ((nowMs: number) => void) | null): void {
       frameHook = hook;
     },
@@ -833,7 +1029,6 @@ export function createHoloScene(
     },
 
     applyCommand(cmd: Command): void {
-      const { halfW, halfH } = getVisibleHalfExtents();
       switch (cmd.kind) {
         case 'hover':
           setHovered(cmd.id);
@@ -888,8 +1083,9 @@ export function createHoloScene(
                 0,
               );
             } else {
-              entity.targetPosition.x += cmd.dx * (halfW * 2);
-              entity.targetPosition.y -= cmd.dy * (halfH * 2);
+              const { wx, wy } = screenDeltaToWorld(cmd.dx, cmd.dy);
+              entity.targetPosition.x += wx;
+              entity.targetPosition.y += wy;
             }
           }
           return;
@@ -900,12 +1096,9 @@ export function createHoloScene(
             entity.grabbed = false;
             entity.hasGrabAnchor = false;
             entity.contactOrb.visible = false;
+            const { wx, wy } = screenDeltaToWorld(cmd.vx, cmd.vy);
             entity.velocity
-              .set(
-                cmd.vx * (halfW * 2) * FLICK_WORLD_GAIN,
-                -cmd.vy * (halfH * 2) * FLICK_WORLD_GAIN,
-                0,
-              )
+              .set(wx * FLICK_WORLD_GAIN, wy * FLICK_WORLD_GAIN, 0)
               .clampLength(0, MAX_SLIDE_SPEED);
           }
           return;
@@ -939,8 +1132,9 @@ export function createHoloScene(
               MAX_SCALE,
               Math.max(MIN_SCALE, entity.targetScale * cmd.factor),
             );
-            entity.targetPosition.x += cmd.panX * (halfW * 2);
-            entity.targetPosition.y -= cmd.panY * (halfH * 2);
+            const { wx, wy } = screenDeltaToWorld(cmd.panX, cmd.panY);
+            entity.targetPosition.x += wx;
+            entity.targetPosition.y += wy;
           }
           return;
         }
@@ -975,6 +1169,18 @@ export function createHoloScene(
       rebuildFloorGrid();
       const pal = THEME_PALETTE[theme];
       for (const entity of entities) {
+        entity.vertexDotMaterial.color.setHex(pal.vertexDot);
+        entity.rightAngleMaterial?.color.setHex(pal.rightAngle);
+        for (const v of entity.vertexLabels) {
+          v.material.map?.dispose();
+          v.material.map = createVertexLabelTexture(
+            v.name,
+            pal.vertexText,
+            pal.vertexHalo,
+            pal.vertexRing,
+          );
+          v.material.needsUpdate = true;
+        }
         entity.badgeMaterial.map?.dispose();
         entity.badgeMaterial.map = createBadgeTexture(
           entity.label,
@@ -1013,6 +1219,7 @@ export function createHoloScene(
       }
       sharedShadowGeom.dispose();
       sharedShadowTexture.dispose();
+      sharedVertexDotGeom.dispose();
       renderer.dispose();
       container.replaceChildren();
     },

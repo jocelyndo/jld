@@ -6,9 +6,12 @@ import {
   ENABLE_HOLD_MS,
   FILTER_RESET_GAP_MS,
   LOST_HAND_GRACE_MS,
+  measureHand,
   oneEuro,
+  POINT_DWELL_MS,
   step,
   type HandFrame,
+  type PoseKind,
 } from '../../packages/gesture-engine/src/index';
 import { makeFrame, makeHandLandmarks, replay, type SyntheticPose } from './fixtures';
 
@@ -40,14 +43,13 @@ describe('T1-G bộ lọc oneEuro', () => {
   });
 });
 
-describe('T1-G phân biệt 100% 5 dáng tay chuẩn hóa theo cỡ bàn tay', () => {
-  it('phân tách rạch ròi point, pinch, fist, open, none trên nhiều cỡ bàn tay', () => {
+describe('T1-G phân biệt 100% 4 dáng tay chuẩn hóa theo cỡ bàn tay', () => {
+  it('phân tách rạch ròi point, pinch (2 ngón & cụm 5 ngón), open, none trên nhiều cỡ bàn tay', () => {
     for (const scale of [0.08, 0.12, 0.25]) {
       expect(classifyPose(makeFrame(0, [{ pose: 'point', scale }]))).toBe('point');
       expect(classifyPose(makeFrame(0, [{ pose: 'pinch', scale }]))).toBe('pinch');
       expect(classifyPose(makeFrame(0, [{ pose: 'pinch_curled', scale }]))).toBe('pinch');
-      expect(classifyPose(makeFrame(0, [{ pose: 'fist', scale }]))).toBe('fist');
-      expect(classifyPose(makeFrame(0, [{ pose: 'fist_occluded', scale }]))).toBe('fist');
+      expect(classifyPose(makeFrame(0, [{ pose: 'pinch_cluster', scale }]))).toBe('pinch');
       expect(classifyPose(makeFrame(0, [{ pose: 'open', scale }]))).toBe('open');
     }
     expect(classifyPose(makeFrame(0, [{ pose: 'open_tilted' }]))).toBe('open');
@@ -55,14 +57,15 @@ describe('T1-G phân biệt 100% 5 dáng tay chuẩn hóa theo cỡ bàn tay', (
     expect(classifyPose(makeFrame(0, []))).toBe('none');
   });
 
-  it('nhận đúng 5 dáng tay trên khung hình không vuông (16:9 và 9:16) khi có aspectRatio', () => {
-    const poses: readonly (readonly [SyntheticPose, string])[] = [
+  it('nhận đúng 4 dáng tay trên khung hình không vuông (16:9 và 9:16) khi có aspectRatio', () => {
+    const poses: readonly (readonly [SyntheticPose, PoseKind])[] = [
       ['point', 'point'],
       ['pinch', 'pinch'],
       ['pinch_curled', 'pinch'],
-      ['fist', 'fist'],
-      ['fist_occluded', 'fist'],
+      ['pinch_cluster', 'pinch'],
       ['open', 'open'],
+      ['open_tilted', 'open'],
+      ['none', 'none'],
     ];
     for (const aspect of [16 / 9, 9 / 16]) {
       for (const [pose, expected] of poses) {
@@ -72,20 +75,27 @@ describe('T1-G phân biệt 100% 5 dáng tay chuẩn hóa theo cỡ bàn tay', (
     }
   });
 
-  it('nắm đấm hơi nới lỏng (ngón cái sát ngón trỏ đang gập) không bị nhận nhầm thành pinch', () => {
-    const looseningFist = [...makeHandLandmarks('fist', 0.5, 0.5, 0.12)];
-    // Nới 2 ngón nhẫn + út để isFist = false nhưng ngón trỏ vẫn gập sát ngón cái
-    looseningFist[14] = { x: 0.5 + 0.32 * 0.12, y: 0.5 - 0.45 * 0.12, z: 0 };
-    looseningFist[15] = { x: 0.5 + 0.34 * 0.12, y: 0.5 - 0.75 * 0.12, z: 0 };
-    looseningFist[16] = { x: 0.5 + 0.36 * 0.12, y: 0.5 - 1.05 * 0.12, z: 0 };
-    looseningFist[18] = { x: 0.5 + 0.62 * 0.12, y: 0.5 - 0.3 * 0.12, z: 0 };
-    looseningFist[19] = { x: 0.5 + 0.66 * 0.12, y: 0.5 - 0.55 * 0.12, z: 0 };
-    looseningFist[20] = { x: 0.5 + 0.7 * 0.12, y: 0.5 - 0.8 * 0.12, z: 0 };
+  it('cụm 5 ngón (pinch_cluster) nhận qua độ tụ cụm ngay cả khi Cái–Trỏ tách > 0.42', () => {
+    const metrics = measureHand(
+      { handedness: 'Right', landmarks: makeHandLandmarks('pinch_cluster', 0.5, 0.5, 0.12) },
+      'none',
+      1,
+    );
+    expect(metrics).not.toBeNull();
+    expect(metrics?.pose).toBe('pinch');
+    expect(metrics?.pinchRatio).toBeGreaterThan(0.42);
+    expect(metrics?.clusterSpreadRatio).toBeLessThanOrEqual(0.42);
+  });
+
+  it('bàn tay xòe hoặc nghỉ nới lỏng không bị nhận nhầm thành point hay pinch', () => {
+    const relaxedOpen = [...makeHandLandmarks('open', 0.5, 0.5, 0.12)];
+    // Khép nhẹ ngón cái nhưng 4 ngón vẫn mở rộng → không thành point/pinch/open
+    relaxedOpen[4] = { x: 0.5 + 0.18 * 0.12, y: 0.5 + 0.35 * 0.12, z: 0 };
     const pose = classifyPose({
       timestampMs: 0,
-      hands: [{ handedness: 'Right', landmarks: looseningFist }],
+      hands: [{ handedness: 'Right', landmarks: relaxedOpen }],
     });
-    expect(pose).not.toBe('pinch');
+    expect(pose).toBe('none');
   });
 });
 
@@ -102,23 +112,29 @@ describe('T1-G bật chế độ đứng lớp và giữ trạng thái khi mất
     );
   });
 
-  it('mất dấu tay <= 250ms giữ êm trạng thái, quá 250ms mới nhả mềm không văng hình', () => {
+  it('mất dấu tay <= 250ms giữ êm trạng thái point_carry, quá 250ms mới nhả mềm không văng hình', () => {
     const active = createGestureState('explore', true);
     const holding = replay(active, [
-      makeFrame(0, [{ pose: 'pinch', x: 0.5, y: 0.5 }], {
+      makeFrame(0, [{ pose: 'point', x: 0.55, y: 0.62 }], {
         targets: [{ id: 'cube-1', x: 0.5, y: 0.5, radius: 0.18 }],
       }),
-      makeFrame(60, [{ pose: 'pinch', x: 0.52, y: 0.5 }], {
+      makeFrame(POINT_DWELL_MS, [{ pose: 'point', x: 0.55, y: 0.62 }], {
+        targets: [{ id: 'cube-1', x: 0.5, y: 0.5, radius: 0.18 }],
+      }),
+      makeFrame(POINT_DWELL_MS + 60, [{ pose: 'point', x: 0.57, y: 0.62 }], {
         targets: [{ id: 'cube-1', x: 0.52, y: 0.5, radius: 0.18 }],
       }),
     ]);
-    expect(holding.state.internal?.engagement).toBe('pinch_move');
+    expect(holding.state.internal?.engagement).toBe('point_carry');
 
-    const shortLost = step(holding.state, makeFrame(60 + 180, []));
-    expect(shortLost.state.internal?.engagement).toBe('pinch_move');
+    const shortLost = step(holding.state, makeFrame(POINT_DWELL_MS + 60 + 180, []));
+    expect(shortLost.state.internal?.engagement).toBe('point_carry');
     expect(shortLost.commands).toHaveLength(0);
 
-    const longLost = step(shortLost.state, makeFrame(60 + LOST_HAND_GRACE_MS + 30, []));
+    const longLost = step(
+      shortLost.state,
+      makeFrame(POINT_DWELL_MS + 60 + LOST_HAND_GRACE_MS + 30, []),
+    );
     expect(longLost.state.internal?.engagement).toBe('idle');
     expect(longLost.commands.some((c) => c.kind === 'release')).toBe(true);
     expect(longLost.commands.some((c) => c.kind === 'flick')).toBe(false);

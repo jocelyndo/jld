@@ -34,7 +34,7 @@ type ArVisualMode = 'off' | 'camera' | 'cutout';
 type TrackerRuntime = 'main' | 'worker';
 type BannerTone = 'idle' | 'loading' | 'active' | 'error';
 type TactileCue = 'grab' | 'release' | 'flick' | 'brake';
-type LegendColorKey = 'point' | 'pinch' | 'fist' | 'zoom' | 'brake' | 'none';
+type LegendColorKey = 'point' | 'pinch' | 'zoom' | 'brake' | 'none';
 
 interface DrawnHand {
   readonly landmarks: readonly WorkerPoint3D[];
@@ -61,6 +61,8 @@ interface OverlayTelemetry {
   gestureKind: HoloGestureKind;
   activeColorKey: LegendColorKey;
   hoveredLabel: string | null;
+  dwellProgress: number;
+  dwellTargetId: string | null;
   ripples: RippleRing[];
 }
 
@@ -85,10 +87,9 @@ const PALM_RING_INDICES: readonly number[] = [0, 5, 9, 13, 17];
 const THUMB_TIP_IDX = 4;
 const INDEX_TIP_IDX = 8;
 
-// Bảng 5 màu cố định khớp tuyệt đối giữa bàn tay Holo và thanh chú thích trên màn hình
+// Bảng 4 màu cố định khớp tuyệt đối giữa bàn tay Holo và thanh chú thích trên màn hình
 const COLOR_POINT_CYAN = '#38BDF8';
-const COLOR_PINCH_GOLD = '#FFC857';
-const COLOR_FIST_PURPLE = '#A855F7';
+const COLOR_PINCH_PURPLE = '#A855F7';
 const COLOR_ZOOM_EMERALD = '#34D399';
 const COLOR_BRAKE_RED = '#FB7185';
 const COLOR_NEUTRAL = '#94A3B8';
@@ -112,16 +113,15 @@ const COLOR_LEGEND: readonly {
   readonly icon: string;
   readonly label: string;
 }[] = [
-  { key: 'point', dot: COLOR_POINT_CYAN, icon: '☝️', label: '1 ngón: Rà chọn' },
-  { key: 'pinch', dot: COLOR_PINCH_GOLD, icon: '🤏', label: 'Chụm: Cầm/Gạt' },
-  { key: 'fist', dot: COLOR_FIST_PURPLE, icon: '✊', label: 'Nắm: Xoay 360°' },
-  { key: 'zoom', dot: COLOR_ZOOM_EMERALD, icon: '🙌', label: '2 tay: Zoom' },
-  { key: 'brake', dot: COLOR_BRAKE_RED, icon: '✋', label: '5 ngón: Phanh' },
+  { key: 'point', dot: COLOR_POINT_CYAN, icon: '🔵', label: '1 ngón: Giữ 1,5s chọn & dời' },
+  { key: 'pinch', dot: COLOR_PINCH_PURPLE, icon: '🟣', label: '1 tay chụm: Xoay 360°' },
+  { key: 'zoom', dot: COLOR_ZOOM_EMERALD, icon: '🟢', label: '2 tay chụm: Zoom' },
+  { key: 'brake', dot: COLOR_BRAKE_RED, icon: '🔴', label: '5 ngón: Phanh' },
 ];
 
 const LOCK_OPTIONS: readonly { readonly id: ActionLock; readonly label: string }[] = [
-  { id: 'auto', label: '✨ 5 màu tự động' },
-  { id: 'move', label: '🟡 Chỉ Cầm/Gạt' },
+  { id: 'auto', label: '✨ 4 màu tự động' },
+  { id: 'move', label: '🔵 Chỉ Giữ & Dời' },
   { id: 'rotate', label: '🟣 Chỉ Xoay 360°' },
   { id: 'zoom', label: '🟢 Chỉ Zoom' },
 ];
@@ -155,20 +155,11 @@ function resolveHandColor(pose: PoseKind, isTwoHandZoom: boolean, actionLock: Ac
   if (isTwoHandZoom) {
     return COLOR_ZOOM_EMERALD;
   }
-  if (actionLock === 'move' && (pose === 'pinch' || pose === 'fist')) {
-    return COLOR_PINCH_GOLD;
-  }
-  if (actionLock === 'rotate' && (pose === 'fist' || pose === 'pinch')) {
-    return COLOR_FIST_PURPLE;
-  }
   if (pose === 'point') {
     return COLOR_POINT_CYAN;
   }
   if (pose === 'pinch') {
-    return COLOR_PINCH_GOLD;
-  }
-  if (pose === 'fist') {
-    return COLOR_FIST_PURPLE;
+    return actionLock === 'auto' || actionLock === 'rotate' ? COLOR_PINCH_PURPLE : COLOR_NEUTRAL;
   }
   if (pose === 'open') {
     return COLOR_BRAKE_RED;
@@ -184,11 +175,16 @@ function resolveLegendKey(
   if (gestureKind === 'two_hand_zoom') {
     return 'zoom';
   }
-  if (gestureKind === 'grab_move' || gestureKind === 'flick') {
-    return 'pinch';
+  if (
+    gestureKind === 'hover' ||
+    gestureKind === 'dwell' ||
+    gestureKind === 'point_carry' ||
+    gestureKind === 'flick'
+  ) {
+    return 'point';
   }
-  if (gestureKind === 'fist_rotate') {
-    return 'fist';
+  if (gestureKind === 'pinch_rotate') {
+    return 'pinch';
   }
   if (gestureKind === 'brake' || primaryPose === 'open') {
     return 'brake';
@@ -197,10 +193,7 @@ function resolveLegendKey(
     return 'point';
   }
   if (primaryPose === 'pinch') {
-    return actionLock === 'rotate' ? 'fist' : 'pinch';
-  }
-  if (primaryPose === 'fist') {
-    return actionLock === 'move' ? 'pinch' : 'fist';
+    return actionLock === 'auto' || actionLock === 'rotate' ? 'pinch' : 'none';
   }
   return 'none';
 }
@@ -269,6 +262,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     gestureKind: 'idle',
     activeColorKey: 'none',
     hoveredLabel: null,
+    dwellProgress: 0,
+    dwellTargetId: null,
     ripples: [],
   });
 
@@ -276,6 +271,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   const [runtime, setRuntime] = useState<TrackerRuntime>('main');
   const [actionLock, setActionLock] = useState<ActionLock>('auto');
   const [soundOn, setSoundOn] = useState(true);
+  const [vertexLabelsOn, setVertexLabelsOn] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [cssFullscreen, setCssFullscreen] = useState(false);
@@ -378,6 +374,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       gestureKind: 'idle',
       activeColorKey: 'none',
       hoveredLabel: null,
+      dwellProgress: 0,
+      dwellTargetId: null,
       ripples: [],
     };
     sceneRef.current?.setPointerHint(null);
@@ -408,7 +406,10 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       sceneRef.current?.applyCommand(cmd);
       if (cmd.kind === 'grab') {
         playTactileSound('grab');
-        spawnRipple(cmd.points[0] ?? null, COLOR_PINCH_GOLD);
+        spawnRipple(
+          cmd.points[0] ?? null,
+          cmd.points.length >= 2 ? COLOR_ZOOM_EMERALD : COLOR_POINT_CYAN,
+        );
       } else if (cmd.kind === 'flick') {
         playTactileSound('flick');
       } else if (cmd.kind === 'brake') {
@@ -496,6 +497,10 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   useEffect(() => {
     sceneRef.current?.setStudioFloorVisible(arMode !== 'camera');
   }, [arMode]);
+
+  useEffect(() => {
+    sceneRef.current?.setVertexLabelsVisible(vertexLabelsOn);
+  }, [vertexLabelsOn]);
 
   useEffect(() => {
     return () => {
@@ -692,6 +697,10 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
 
       const primaryPose: PoseKind = drawnHands[0]?.pose ?? 'none';
       const legendKey = resolveLegendKey(gestureKind, primaryPose, lock);
+      const dwellProgress =
+        gestureState.dwellProgress ?? gestureState.internal?.dwellProgress ?? 0;
+      const dwellTargetId =
+        gestureState.dwellTargetId ?? gestureState.internal?.dwellTargetId ?? null;
 
       overlayRef.current = {
         ...overlayRef.current,
@@ -705,6 +714,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         gestureKind,
         activeColorKey: legendKey,
         hoveredLabel,
+        dwellProgress,
+        dwellTargetId,
       };
 
       if (legendKey !== lastLegendRef.current) {
@@ -734,7 +745,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, stageW, stageH);
 
-      const { motion, pointer, gestureKind, hoveredLabel, ripples } = overlayRef.current;
+      const { motion, pointer, gestureKind, hoveredLabel, dwellProgress, dwellTargetId, ripples } =
+        overlayRef.current;
       const hands = extrapolateHands(motion, nowMs, reducedMotion);
       const isTwoHandZoom = gestureKind === 'two_hand_zoom';
       const lock = actionLockRef.current;
@@ -830,7 +842,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         if (palmCount > 0) {
           const cx = palmX / palmCount;
           const cy = palmY / palmCount;
-          if (hand.pose === 'fist') {
+          if (hand.pose === 'pinch' && !isTwoHandZoom) {
             const angle = reducedMotion ? 0 : (nowMs / 1000) * 4.2;
             ctx.beginPath();
             ctx.arc(cx, cy, 22, angle, angle + Math.PI * 1.45);
@@ -888,11 +900,11 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.strokeStyle = COLOR_ZOOM_EMERALD;
         ctx.lineWidth = 2.4;
         ctx.stroke();
-      } else if (leftPinch && gestureKind === 'grab_move' && activeCenter) {
+      } else if (gestureKind === 'point_carry' && pointer && activeCenter) {
         ctx.beginPath();
-        ctx.moveTo(leftPinch.x, leftPinch.y);
+        ctx.moveTo(pointer.x * stageW, pointer.y * stageH);
         ctx.lineTo(activeCenter.x * stageW, activeCenter.y * stageH);
-        ctx.strokeStyle = COLOR_PINCH_GOLD;
+        ctx.strokeStyle = COLOR_POINT_CYAN;
         ctx.lineWidth = 2.2;
         ctx.setLineDash([5, 4]);
         ctx.stroke();
@@ -906,10 +918,13 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         const reticleColor =
           gestureKind === 'two_hand_zoom'
             ? COLOR_ZOOM_EMERALD
-            : gestureKind === 'grab_move'
-              ? COLOR_PINCH_GOLD
-              : gestureKind === 'fist_rotate'
-                ? COLOR_FIST_PURPLE
+            : gestureKind === 'point_carry' ||
+                gestureKind === 'dwell' ||
+                gestureKind === 'hover' ||
+                gestureKind === 'flick'
+              ? COLOR_POINT_CYAN
+              : gestureKind === 'pinch_rotate'
+                ? COLOR_PINCH_PURPLE
                 : gestureKind === 'brake'
                   ? COLOR_BRAKE_RED
                   : COLOR_POINT_CYAN;
@@ -920,6 +935,29 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.strokeStyle = reticleColor;
         ctx.lineWidth = 2.2;
         ctx.stroke();
+
+        // Vòng tròn tiến độ dwell 1,5s quanh đầu ngón trỏ khi giữ chọn vật thể
+        const clampedDwell = Math.min(1, Math.max(0, dwellProgress));
+        if ((gestureKind === 'dwell' || dwellTargetId !== null) && clampedDwell > 0) {
+          const dwellRadius = radius + 7;
+          ctx.beginPath();
+          ctx.arc(rx, ry, dwellRadius, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
+          ctx.lineWidth = 3.5;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(rx, ry, dwellRadius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * clampedDwell);
+          ctx.strokeStyle = COLOR_POINT_CYAN;
+          ctx.lineWidth = 3.5;
+          ctx.stroke();
+        } else if (gestureKind === 'point_carry') {
+          ctx.beginPath();
+          ctx.arc(rx, ry, radius + 6, 0, Math.PI * 2);
+          ctx.strokeStyle = COLOR_POINT_CYAN;
+          ctx.lineWidth = 2.6;
+          ctx.stroke();
+        }
 
         const tickInner = radius + 3;
         const tickOuter = radius + 8;
@@ -1118,7 +1156,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             rtLabel +
             ' (' +
             delegate +
-            ') · 🔵 1 ngón: Rà · 🟡 Chụm: Cầm/Gạt · 🟣 Nắm: Xoay 360° · 🟢 2 tay: Zoom · 🔴 5 ngón: Phanh',
+            ') · 🔵 1 ngón: Giữ 1,5s chọn & dời · 🟣 1 tay chụm: Xoay 360° · 🟢 2 tay chụm: Zoom · 🔴 5 ngón: Phanh',
         });
         lastHudTick = performance.now();
         scheduleVfc();
@@ -1253,7 +1291,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         icon: '●',
         text:
           nextMode === 'cutout'
-            ? '✨ AR Tách nền · Ẩn nền camera, chỉ hiện bàn tay 5 màu & hình 3D real-time'
+            ? '✨ AR Tách nền · Ẩn nền camera, chỉ hiện bàn tay 4 màu & hình 3D real-time'
             : '📷 AR Camera · Hình 3D chồng trực tiếp lên camera thật',
       });
     }
@@ -1344,6 +1382,15 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             <button
               type="button"
               className="btn-glass"
+              aria-pressed={vertexLabelsOn}
+              onClick={() => setVertexLabelsOn((prev) => !prev)}
+            >
+              <span aria-hidden="true">🏷️ </span>
+              Nhãn đỉnh
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
               aria-pressed={fullModeActive}
               onClick={() => void handleToggleFullscreen()}
             >
@@ -1362,7 +1409,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           </div>
         </div>
 
-        {/* Thanh 5 màu cử chỉ trực tiếp: sáng đèn đúng màu bàn tay đang phát hiện */}
+        {/* Thanh 4 màu cử chỉ trực tiếp: sáng đèn đúng màu bàn tay đang phát hiện */}
         <div
           className="color-legend-bar"
           role="status"

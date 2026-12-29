@@ -25,7 +25,14 @@ export interface SceneTarget {
 export type ActionLock = 'auto' | 'move' | 'rotate' | 'zoom';
 
 export type HoloGestureKind =
-  'idle' | 'hover' | 'grab_move' | 'flick' | 'fist_rotate' | 'two_hand_zoom' | 'brake';
+  | 'idle'
+  | 'hover'
+  | 'dwell'
+  | 'point_carry'
+  | 'flick'
+  | 'pinch_rotate'
+  | 'two_hand_zoom'
+  | 'brake';
 
 export type Command =
   | { kind: 'hover'; id: ObjectId | null; point: ScreenPoint | null }
@@ -63,4 +70,6 @@ export interface GestureState {
   readonly mode: GestureMode;
   readonly active: boolean;
   readonly sinceMs: number | null;
+  readonly dwellProgress?: number;
+  readonly dwellTargetId?: ObjectId | null;
 }
