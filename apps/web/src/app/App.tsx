@@ -28,11 +28,20 @@ import {
 } from '../features/viewport-3d';
 
 type AppTab = 'stage' | 'spike';
+type ArVisualMode = 'off' | 'camera' | 'cutout';
 type BannerTone = 'idle' | 'loading' | 'active' | 'error';
+type TactileCue = 'grab' | 'release' | 'flick' | 'brake';
 
 interface DrawnHand {
   readonly landmarks: readonly WorkerPoint3D[];
   readonly pose: PoseKind;
+}
+
+interface RippleRing {
+  readonly x: number;
+  readonly y: number;
+  readonly bornMs: number;
+  readonly color: string;
 }
 
 interface OverlayTelemetry {
@@ -40,6 +49,7 @@ interface OverlayTelemetry {
   pointer: ScreenPoint | null;
   gestureKind: HoloGestureKind;
   hoveredLabel: string | null;
+  ripples: RippleRing[];
 }
 
 interface HudMetrics {
@@ -52,6 +62,7 @@ interface HudMetrics {
 const CAMERA_IDEAL_WIDTH = 640;
 const CAMERA_IDEAL_HEIGHT = 480;
 const HUD_REFRESH_MS = 450;
+const RIPPLE_DURATION_MS = 380;
 const ZOOM_IN_STEP = 1.18;
 const ZOOM_OUT_STEP = 0.85;
 
@@ -70,10 +81,10 @@ const SHAPE_BUTTONS: readonly {
   readonly icon: string;
   readonly label: string;
 }[] = [
-  { kind: 'pyramid', icon: '▲', label: 'Chóp S.ABCD' },
+  { kind: 'pyramid', icon: '▲', label: 'Chóp' },
   { kind: 'cube', icon: '◼', label: 'Lập phương' },
   { kind: 'prism', icon: '△', label: 'Lăng trụ' },
-  { kind: 'sphere', icon: '●', label: 'Hình cầu' },
+  { kind: 'sphere', icon: '●', label: 'Cầu' },
   { kind: 'octahedron', icon: '◆', label: 'Bát diện' },
 ];
 
@@ -116,30 +127,32 @@ function buildPillText(
     return { icon: '🔍', label: 'Zoom 2 tay: ' + targetName, tone: 'zoom' };
   }
   if (kind === 'grab_move') {
-    return { icon: '✋', label: 'Đang cầm: ' + targetName, tone: 'pinch' };
+    return { icon: '✋', label: 'Đang cầm 1:1: ' + targetName, tone: 'pinch' };
   }
   if (kind === 'flick') {
     return { icon: '🚀', label: 'Gạt hình: ' + targetName, tone: 'pinch' };
   }
-  if (kind === 'fist_rotate') {
+  if (kind === 'fist_rotate' || kind === 'pinch_rotate') {
     return { icon: '🔄', label: 'Đang xoay 360°: ' + targetName, tone: 'fist' };
   }
   if (kind === 'brake') {
     return { icon: '🛑', label: 'Đã phanh dừng', tone: 'brake' };
   }
   if (hoveredLabel) {
-    return { icon: '🎯', label: 'Rà ngắm: ' + hoveredLabel, tone: 'hover' };
+    return { icon: '🎯', label: 'Rà trúng: ' + hoveredLabel, tone: 'hover' };
   }
   return { icon: '🎯', label: 'Rà ngắm', tone: 'idle' };
 }
 
 function HoloStage({ dark }: { readonly dark: boolean }) {
+  const stageRootRef = useRef<HTMLDivElement>(null);
   const viewportHostRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hudCanvasRef = useRef<HTMLCanvasElement>(null);
   const sceneRef = useRef<HoloSceneViewport | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const scaleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const supportsResizeBitmapRef = useRef<boolean>(true);
   const isRequestingCameraRef = useRef<boolean>(false);
   const overlayRef = useRef<OverlayTelemetry>({
@@ -147,10 +160,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     pointer: null,
     gestureKind: 'idle',
     hoveredLabel: null,
+    ripples: [],
   });
 
-  const [cameraOn, setCameraOn] = useState(false);
-  const [showArVideo, setShowArVideo] = useState(true);
+  const [arMode, setArMode] = useState<ArVisualMode>('off');
+  const [soundOn, setSoundOn] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [cssFullscreen, setCssFullscreen] = useState(false);
   const [banner, setBanner] = useState<{
     readonly tone: BannerTone;
     readonly icon: string;
@@ -158,7 +175,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   }>({
     tone: 'idle',
     icon: '⏸',
-    text: 'Sẵn sàng · Click chọn/kéo chuột hoặc bấm Bật tay AR',
+    text: 'Chọn 📷 AR Camera hoặc ✨ AR Tách nền để cầm hình bằng tay · Chuột/cảm ứng luôn sẵn sàng',
   });
   const [sceneSnapshot, setSceneSnapshot] = useState<SceneSnapshot>({
     shapes: [],
@@ -177,10 +194,82 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     delegate: '—',
   });
 
+  const soundOnRef = useRef(soundOn);
+  soundOnRef.current = soundOn;
   const lastPillKeyRef = useRef<string>('');
+  const cameraActive = arMode !== 'off';
+  const showCameraFeed = arMode === 'camera';
+
+  const playTactileSound = useCallback((cue: TactileCue): void => {
+    if (!soundOnRef.current || typeof AudioContext === 'undefined') {
+      return;
+    }
+    try {
+      let ctx = audioCtxRef.current;
+      if (!ctx) {
+        ctx = new AudioContext();
+        audioCtxRef.current = ctx;
+      }
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+
+      if (cue === 'grab') {
+        osc.frequency.setValueAtTime(520, now);
+        osc.frequency.exponentialRampToValueAtTime(760, now + 0.04);
+        gain.gain.setValueAtTime(0.08, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      } else if (cue === 'flick') {
+        osc.frequency.setValueAtTime(420, now);
+        osc.frequency.exponentialRampToValueAtTime(680, now + 0.05);
+        gain.gain.setValueAtTime(0.07, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+      } else if (cue === 'brake') {
+        osc.frequency.setValueAtTime(240, now);
+        osc.frequency.exponentialRampToValueAtTime(140, now + 0.06);
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+      } else {
+        osc.frequency.setValueAtTime(360, now);
+        osc.frequency.exponentialRampToValueAtTime(250, now + 0.035);
+        gain.gain.setValueAtTime(0.05, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      }
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.08);
+    } catch (err: unknown) {
+      void err;
+    }
+  }, []);
+
+  const spawnRipple = useCallback((pt: ScreenPoint | null, color: string): void => {
+    if (!pt) {
+      return;
+    }
+    overlayRef.current.ripples.push({
+      x: pt.x,
+      y: pt.y,
+      bornMs: performance.now(),
+      color,
+    });
+  }, []);
 
   const clearOverlayCanvas = useCallback((): void => {
-    overlayRef.current = { hands: [], pointer: null, gestureKind: 'idle', hoveredLabel: null };
+    overlayRef.current = {
+      hands: [],
+      pointer: null,
+      gestureKind: 'idle',
+      hoveredLabel: null,
+      ripples: [],
+    };
+    sceneRef.current?.setPointerHint(null);
     const canvas = hudCanvasRef.current;
     if (!canvas) {
       return;
@@ -203,11 +292,65 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     clearOverlayCanvas();
   }, [clearOverlayCanvas]);
 
-  const dispatchCommand = useCallback((cmd: Command): void => {
-    sceneRef.current?.applyCommand(cmd);
+  const dispatchCommand = useCallback(
+    (cmd: Command): void => {
+      sceneRef.current?.applyCommand(cmd);
+      if (cmd.kind === 'grab') {
+        playTactileSound('grab');
+        spawnRipple(cmd.points[0] ?? null, COLOR_PINCH);
+      } else if (cmd.kind === 'flick') {
+        playTactileSound('flick');
+      } else if (cmd.kind === 'brake') {
+        playTactileSound('brake');
+        spawnRipple(overlayRef.current.pointer, '#FF8A8A');
+      } else if (cmd.kind === 'release') {
+        playTactileSound('release');
+      }
+    },
+    [playTactileSound, spawnRipple],
+  );
+
+  // Theo dõi trạng thái Fullscreen thật của trình duyệt
+  useEffect(() => {
+    const onFsChange = (): void => {
+      setIsFullscreen(document.fullscreenElement !== null);
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
   }, []);
 
-  // Khởi tạo Multi-Shape 3D Holo Scene + điều khiển chuột/cảm ứng song song (ngoài React state)
+  const handleToggleFullscreen = async (): Promise<void> => {
+    const target = stageRootRef.current;
+    if (!target) {
+      return;
+    }
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch (err: unknown) {
+        void err;
+        setCssFullscreen(false);
+      }
+      return;
+    }
+    if (cssFullscreen) {
+      setCssFullscreen(false);
+      return;
+    }
+    if (typeof target.requestFullscreen === 'function') {
+      try {
+        await target.requestFullscreen();
+        return;
+      } catch (err: unknown) {
+        void err;
+      }
+    }
+    // Đường lui CSS 100dvh cho iPhone Safari / Zalo WebView
+    setCssFullscreen(true);
+  };
+
   useEffect(() => {
     const host = viewportHostRef.current;
     if (!host) {
@@ -241,15 +384,21 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     sceneRef.current?.setTheme(dark ? 'dark' : 'light');
   }, [dark]);
 
+  // Ở chế độ AR Tách nền hoặc Tắt camera: hiện lưới sàn studio cho chiều sâu 3D cực rõ
+  useEffect(() => {
+    sceneRef.current?.setStudioFloorVisible(arMode !== 'camera');
+  }, [arMode]);
+
   useEffect(() => {
     return () => {
       stopCameraTracks();
+      void audioCtxRef.current?.close();
     };
   }, [stopCameraTracks]);
 
-  // Luồng nhận tay Worker + vẽ Spatial Reticle & khung tay Holo (ngoài React state)
+  // Luồng camera + Worker dùng chung cho cả 📷 AR Camera và ✨ AR Tách nền (chuyển qua lại KHÔNG chớp, KHÔNG tắt stream!)
   useEffect(() => {
-    if (!cameraOn) {
+    if (!cameraActive) {
       stopCameraTracks();
       return;
     }
@@ -346,9 +495,28 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, stageW, stageH);
 
-      const { hands, pointer, gestureKind, hoveredLabel } = overlayRef.current;
+      const { hands, pointer, gestureKind, hoveredLabel, ripples } = overlayRef.current;
       const pinchCenters: ScreenPoint[] = [];
       const activeCenter = sceneRef.current?.getActiveScreenCenter() ?? null;
+
+      // Sóng chạm lan tỏa tại điểm chạm vật lý
+      const aliveRipples: RippleRing[] = [];
+      for (const r of ripples) {
+        const age = nowMs - r.bornMs;
+        if (age >= RIPPLE_DURATION_MS || reducedMotion) {
+          continue;
+        }
+        aliveRipples.push(r);
+        const t = age / RIPPLE_DURATION_MS;
+        ctx.beginPath();
+        ctx.arc(r.x * stageW, r.y * stageH, 14 + t * 38, 0, Math.PI * 2);
+        ctx.strokeStyle = r.color;
+        ctx.globalAlpha = 1 - t;
+        ctx.lineWidth = 2.6 * (1 - t * 0.5);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      overlayRef.current.ripples = aliveRipples;
 
       for (let hIdx = 0; hIdx < hands.length; hIdx += 1) {
         const hand = hands[hIdx];
@@ -368,7 +536,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
 
-        // Lòng bàn tay ngũ giác hologram nhẹ
         ctx.beginPath();
         let started = false;
         let palmX = 0;
@@ -395,14 +562,13 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           ctx.closePath();
           ctx.fillStyle =
             hand.pose === 'pinch'
-              ? 'rgba(255, 200, 87, 0.16)'
+              ? 'rgba(255, 200, 87, 0.18)'
               : hand.pose === 'fist'
-                ? 'rgba(167, 139, 250, 0.18)'
-                : 'rgba(76, 201, 240, 0.1)';
+                ? 'rgba(167, 139, 250, 0.2)'
+                : 'rgba(76, 201, 240, 0.12)';
           ctx.fill();
         }
 
-        // Khung xương 21 khớp đã đồng bộ tuyệt đối trục gương & cover
         for (const pair of HAND_CONNECTIONS) {
           const a = pts[pair[0]];
           const b = pts[pair[1]];
@@ -418,14 +584,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
           ctx.strokeStyle = COLOR_HALO;
-          ctx.lineWidth = 3.8;
+          ctx.lineWidth = 4;
           ctx.stroke();
 
           ctx.beginPath();
           ctx.moveTo(x1, y1);
           ctx.lineTo(x2, y2);
           ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = 2;
+          ctx.lineWidth = 2.2;
           ctx.stroke();
         }
 
@@ -433,11 +599,11 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           const cx = palmX / palmCount;
           const cy = palmY / palmCount;
           if (hand.pose === 'fist') {
-            const angle = reducedMotion ? 0 : (nowMs / 1000) * 3.2;
+            const angle = reducedMotion ? 0 : (nowMs / 1000) * 3.6;
             ctx.beginPath();
-            ctx.arc(cx, cy, 20, angle, angle + Math.PI * 1.45);
+            ctx.arc(cx, cy, 22, angle, angle + Math.PI * 1.45);
             ctx.strokeStyle = COLOR_FIST;
-            ctx.lineWidth = 3;
+            ctx.lineWidth = 3.2;
             ctx.stroke();
           } else {
             ctx.beginPath();
@@ -460,13 +626,12 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           ctx.lineWidth = 2.6;
           ctx.stroke();
           ctx.beginPath();
-          ctx.arc(px, py, 4, 0, Math.PI * 2);
+          ctx.arc(px, py, 4.5, 0, Math.PI * 2);
           ctx.fillStyle = '#FFFFFF';
           ctx.fill();
         }
       }
 
-      // Tia năng lượng 2 tay khi Zoom/Xoay 2 tay
       const leftPinch = pinchCenters[0];
       const rightPinch = pinchCenters[1];
       if (leftPinch && rightPinch) {
@@ -486,20 +651,18 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.lineWidth = 2.2;
         ctx.stroke();
       } else if (leftPinch && gestureKind === 'grab_move' && activeCenter) {
-        // Dây bám từ điểm chụm 1 tay vào tâm hình đang cầm
         ctx.beginPath();
         ctx.moveTo(leftPinch.x, leftPinch.y);
         ctx.lineTo(activeCenter.x * stageW, activeCenter.y * stageH);
-        ctx.strokeStyle = 'rgba(255, 200, 87, 0.65)';
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = 'rgba(255, 200, 87, 0.72)';
+        ctx.lineWidth = 2.2;
         ctx.setLineDash([5, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
       }
 
-      // Spatial Reticle (Con trỏ không gian Holo bám mượt đầu ngón tay)
       if (pointer) {
-        const alpha = reducedMotion ? 1 : 0.42;
+        const alpha = reducedMotion ? 1 : 0.48;
         smoothedReticle = smoothedReticle
           ? {
               x: smoothedReticle.x + (pointer.x - smoothedReticle.x) * alpha,
@@ -511,7 +674,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         const reticleColor =
           gestureKind === 'grab_move'
             ? COLOR_PINCH
-            : gestureKind === 'fist_rotate'
+            : gestureKind === 'fist_rotate' || gestureKind === 'pinch_rotate'
               ? COLOR_FIST
               : gestureKind === 'two_hand_zoom'
                 ? COLOR_OPEN
@@ -526,7 +689,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.lineWidth = 2.2;
         ctx.stroke();
 
-        // 4 vạch chữ thập tâm ngắm Sci-Fi
         const tickInner = radius + 3;
         const tickOuter = radius + 8;
         ctx.beginPath();
@@ -560,7 +722,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       }
       stopCameraTracks();
       setBanner({ tone, icon, text });
-      setCameraOn(false);
+      setArMode('off');
     };
 
     const loop = (): void => {
@@ -698,9 +860,9 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             tone: 'active',
             icon: '●',
             text:
-              'Holo-UI tay đang bật (' +
+              'Holo-UI tay đã bật (' +
               data.delegate +
-              ') · Xòe: rà/phanh · Chụm 1 tay: cầm/gạt · Nắm đấm: xoay 360° · 2 tay chụm: zoom',
+              ') · Chụm trúng hình: cầm 1:1 & gạt · Nắm đấm hoặc chụm ngoài: xoay 360° · 2 tay chụm: zoom',
           });
           lastHudTick = performance.now();
           scheduleVfc();
@@ -724,8 +886,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           stageH,
         );
 
-        // Quy đổi tuyệt đối gương X (1 - x) + object-fit: cover sang hệ tọa độ viewport [0..1]
-        // để con trỏ tay, xương tay và chiếu 3D của các hình khớp khít 1:1.
         const viewportHands = data.landmarks.map((hand, idx) => {
           const rawHanded = data.handednesses[idx] ?? 'Right';
           const handedness: 'Left' | 'Right' = rawHanded === 'Left' ? 'Right' : 'Left';
@@ -773,6 +933,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           viewportHands.length > 0 && pointerFilter
             ? { x: pointerFilter.x.x, y: pointerFilter.y.x }
             : null;
+        currentScene?.setPointerHint(pointerPt);
 
         const drawnHands: DrawnHand[] = viewportHands.map((h) => {
           const confirmedPose = gestureState.internal?.tracks[h.handedness]?.confirmed ?? 'none';
@@ -784,6 +945,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         });
 
         overlayRef.current = {
+          ...overlayRef.current,
           hands: drawnHands,
           pointer: pointerPt,
           gestureKind,
@@ -856,10 +1018,10 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [cameraOn, dispatchCommand, stopCameraTracks]);
+  }, [cameraActive, dispatchCommand, stopCameraTracks]);
 
-  const handleToggleCamera = (): void => {
-    if (cameraOn) {
+  const handleSelectArMode = (nextMode: ArVisualMode): void => {
+    if (nextMode === 'off') {
       stopCameraTracks();
       setBanner({
         tone: 'idle',
@@ -868,69 +1030,46 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       });
       setPillState({ icon: '🎯', label: 'Rà ngắm', tone: 'idle' });
       lastPillKeyRef.current = '';
-      setCameraOn(false);
-    } else {
-      setCameraOn(true);
+    } else if (cameraActive) {
+      setBanner({
+        tone: 'active',
+        icon: '●',
+        text:
+          nextMode === 'cutout'
+            ? '✨ AR Tách nền đang bật · Đã ẩn nền camera, chỉ hiển thị bàn tay Holo & hình 3D'
+            : '📷 AR Camera đang bật · Hiển thị hình 3D chồng trực tiếp lên camera thật',
+      });
     }
+    setArMode(nextMode);
   };
 
+  const fullModeActive = isFullscreen || cssFullscreen;
+
   return (
-    <section className="stage-workspace" aria-label="Không gian 3D Holo-UI đa vật thể">
-      <div className="stage-main">
+    <div
+      ref={stageRootRef}
+      className={fullModeActive ? 'holo-root holo-fullscreen' : 'holo-root'}
+      aria-label="Không gian 3D Holo-UI toàn màn hình"
+    >
+      <div className="stage-3d-immersive">
+        <video
+          ref={videoRef}
+          muted
+          playsInline
+          className={showCameraFeed ? 'ar-video ar-video-visible' : 'ar-video'}
+        />
         <div
-          className={'status-banner status-' + (banner.tone === 'active' ? 'ok' : banner.tone)}
-          role="status"
-          aria-live="polite"
-        >
-          <span className="status-icon" aria-hidden="true">
-            {banner.icon}
-          </span>
-          <span className="status-text">{banner.text}</span>
-        </div>
+          ref={viewportHostRef}
+          className="three-host"
+          aria-label="Không gian 3D đa vật thể (click chọn, kéo xoay, chuột phải hoặc Shift+kéo di chuyển, cuộn zoom)"
+        />
+        <canvas ref={hudCanvasRef} className="hand-hud-canvas" aria-hidden="true" />
 
-        <div className="toolbar shape-bar" role="group" aria-label="Thêm và quản lý hình 3D">
-          {SHAPE_BUTTONS.map((btn) => (
-            <button
-              key={btn.kind}
-              type="button"
-              onClick={() => sceneRef.current?.addShape(btn.kind)}
-            >
-              <span aria-hidden="true">+ {btn.icon} </span>
-              {btn.label}
-            </button>
-          ))}
-          <button
-            type="button"
-            className="btn-danger"
-            disabled={sceneSnapshot.shapes.length === 0}
-            onClick={() => sceneRef.current?.removeSelected()}
-          >
-            <span aria-hidden="true">🗑 </span>
-            Xóa chọn
-          </button>
-          <button type="button" onClick={() => sceneRef.current?.resetScene()}>
-            <span aria-hidden="true">↺ </span>
-            Sắp xếp lại
-          </button>
-        </div>
-
-        <div className="stage-3d">
-          <video
-            ref={videoRef}
-            muted
-            playsInline
-            className={cameraOn && showArVideo ? 'ar-video ar-video-visible' : 'ar-video'}
-          />
-          <div
-            ref={viewportHostRef}
-            className="three-host"
-            aria-label="Không gian 3D đa vật thể (click chọn hình, kéo xoay, chuột phải hoặc Shift+kéo để di chuyển, cuộn để zoom)"
-          />
-          <canvas ref={hudCanvasRef} className="hand-hud-canvas" aria-hidden="true" />
-
+        {/* Thanh nổi phía trên: Thông số + 3 chế độ AR (Camera / Tách nền / Tắt) + Toàn màn hình */}
+        <div className="floating-top-bar">
           <div className="stage-hud-chip" aria-label="Thông số hiệu năng">
             <span>3D: {metrics.renderFps.toFixed(0)} FPS</span>
-            {cameraOn ? (
+            {cameraActive ? (
               <span>
                 · Tay: {metrics.handHz.toFixed(0)} Hz ({metrics.detectMs.toFixed(1)} ms ·{' '}
                 {metrics.delegate})
@@ -939,52 +1078,137 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             <span>· {sceneSnapshot.shapes.length} hình</span>
           </div>
 
-          <div className={'holo-pill holo-pill-' + pillState.tone} role="status" aria-live="polite">
-            <span aria-hidden="true">{pillState.icon} </span>
-            <span>{pillState.label}</span>
+          <div className="floating-actions" role="group" aria-label="Chế độ AR và Toàn màn hình">
+            <button
+              type="button"
+              className="btn-glass"
+              aria-pressed={arMode === 'camera'}
+              onClick={() => handleSelectArMode('camera')}
+            >
+              <span aria-hidden="true">📷 </span>
+              AR Camera
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
+              aria-pressed={arMode === 'cutout'}
+              onClick={() => handleSelectArMode('cutout')}
+            >
+              <span aria-hidden="true">✨ </span>
+              AR Tách nền
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
+              aria-pressed={arMode === 'off'}
+              onClick={() => handleSelectArMode('off')}
+            >
+              <span aria-hidden="true">⏹ </span>
+              Tắt tay
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
+              aria-pressed={soundOn}
+              onClick={() => setSoundOn((prev) => !prev)}
+            >
+              <span aria-hidden="true">{soundOn ? '🔊 ' : '🔇 '}</span>
+              {soundOn ? 'Tiếng' : 'Im'}
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
+              aria-pressed={fullModeActive}
+              onClick={() => void handleToggleFullscreen()}
+            >
+              <span aria-hidden="true">{fullModeActive ? '✕ ' : '⛶ '}</span>
+              {fullModeActive ? 'Thu gọn' : 'Toàn màn hình'}
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
+              aria-pressed={drawerOpen}
+              onClick={() => setDrawerOpen((prev) => !prev)}
+            >
+              <span aria-hidden="true">☰ </span>
+              Hướng dẫn
+            </button>
           </div>
         </div>
 
-        <div className="toolbar" role="group" aria-label="Điều khiển camera và dự phòng">
-          <button type="button" aria-pressed={cameraOn} onClick={handleToggleCamera}>
-            <span aria-hidden="true">{cameraOn ? '⏹ ' : '🖐 '}</span>
-            {cameraOn ? 'Tắt tay AR' : 'Bật tay AR'}
-          </button>
+        {/* Pill trạng thái cử chỉ gọn ngay phía trên dock */}
+        <div className={'holo-pill holo-pill-' + pillState.tone} role="status" aria-live="polite">
+          <span aria-hidden="true">{pillState.icon} </span>
+          <span>{pillState.label}</span>
+        </div>
+
+        {/* Thanh nổi phía dưới: Thêm hình nhanh + Phanh / Zoom / Xóa / Reset */}
+        <div
+          className="floating-bottom-dock"
+          role="group"
+          aria-label="Thanh thêm hình và điều khiển"
+        >
+          {SHAPE_BUTTONS.map((btn) => (
+            <button
+              key={btn.kind}
+              type="button"
+              className="btn-glass"
+              onClick={() => sceneRef.current?.addShape(btn.kind)}
+            >
+              <span aria-hidden="true">+ {btn.icon} </span>
+              {btn.label}
+            </button>
+          ))}
           <button
             type="button"
-            aria-pressed={showArVideo}
-            onClick={() => setShowArVideo((prev) => !prev)}
+            className="btn-glass"
+            onClick={() => dispatchCommand({ kind: 'brake' })}
           >
-            <span aria-hidden="true">{showArVideo ? '📷 ' : '🎨 '}</span>
-            {showArVideo ? 'Nền AR' : 'Nền trơn'}
-          </button>
-          <button type="button" onClick={() => dispatchCommand({ kind: 'brake' })}>
             <span aria-hidden="true">🛑 </span>
             Phanh
           </button>
           <button
             type="button"
+            className="btn-glass"
             onClick={() => dispatchCommand({ kind: 'zoom', factor: ZOOM_IN_STEP })}
           >
-            <span aria-hidden="true">➕ </span>
-            To
+            <span aria-hidden="true">➕</span>
           </button>
           <button
             type="button"
+            className="btn-glass"
             onClick={() => dispatchCommand({ kind: 'zoom', factor: ZOOM_OUT_STEP })}
           >
-            <span aria-hidden="true">➖ </span>
-            Nhỏ
+            <span aria-hidden="true">➖</span>
+          </button>
+          <button
+            type="button"
+            className="btn-glass btn-danger"
+            disabled={sceneSnapshot.shapes.length === 0}
+            onClick={() => sceneRef.current?.removeSelected()}
+          >
+            <span aria-hidden="true">🗑 </span>
+            Xóa
+          </button>
+          <button
+            type="button"
+            className="btn-glass"
+            onClick={() => sceneRef.current?.resetScene()}
+          >
+            <span aria-hidden="true">↺ </span>
+            Xếp lại
           </button>
         </div>
-      </div>
 
-      <aside className="stage-panel" aria-label="Danh sách hình và 4 cử chỉ Holo-UI">
-        <div className="panel-card">
-          <h2 className="panel-heading">Hình trong không gian ({sceneSnapshot.shapes.length})</h2>
-          {sceneSnapshot.shapes.length === 0 ? (
-            <p className="panel-desc">Chưa có hình nào. Bấm nút + phía trên để thêm hình 3D.</p>
-          ) : (
+        {/* Ngăn kéo phải thu gọn: Danh sách hình & 4 cử chỉ Holo-UI */}
+        {drawerOpen ? (
+          <aside className="floating-drawer" aria-label="Danh sách hình và hướng dẫn cử chỉ">
+            <div className="drawer-header">
+              <strong>Danh sách hình ({sceneSnapshot.shapes.length})</strong>
+              <button type="button" className="btn-glass" onClick={() => setDrawerOpen(false)}>
+                ✕ Đóng
+              </button>
+            </div>
             <div className="shape-chips" role="group" aria-label="Chọn hình đang thao tác">
               {sceneSnapshot.shapes.map((item) => (
                 <button
@@ -999,36 +1223,45 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
                 </button>
               ))}
             </div>
-          )}
-        </div>
+            <hr className="drawer-divider" />
+            <ul className="gesture-guide">
+              <li>
+                <strong>🙌 2 tay cùng chụm (P1):</strong> Phóng to/nhỏ + xoay 3D trục 2 tay.
+              </li>
+              <li>
+                <strong>🤏 Chụm trúng hình (P2):</strong> Cầm dính 1:1 vào ngón tay; vung nhanh rồi
+                nhả để <strong>gạt hình</strong> trượt êm.
+              </li>
+              <li>
+                <strong>✊ Nắm đấm (hoặc chụm ngoài khoảng trống) (P3):</strong> Xoay 360° mọi hướng
+                siêu nhạy, không rớt khi nghiêng cổ tay.
+              </li>
+              <li>
+                <strong>✋ Xòe 5 ngón (P4):</strong> Rà ngắm chọn hình; giữ yên 150 ms để{' '}
+                <strong>phanh dừng</strong>.
+              </li>
+            </ul>
+            <p className="privacy-note">
+              🔒 Video chỉ xử lý trên máy. Chuột: click chọn, kéo trái xoay, Shift/chuột phải di
+              chuyển & gạt, cuộn zoom.
+            </p>
+          </aside>
+        ) : null}
+      </div>
 
-        <div className="panel-card">
-          <h2 className="panel-heading">4 cử chỉ Holo-UI (tách bạch)</h2>
-          <ul className="gesture-guide">
-            <li>
-              <strong>🙌 2 tay cùng chụm (P1):</strong> Phóng to/Thu nhỏ + xoay trục 2 tay cho hình
-              đang chọn.
-            </li>
-            <li>
-              <strong>🤏 1 tay chụm cái+trỏ (P2):</strong> Cầm & di chuyển đúng hình đang ngắm; vung
-              nhanh rồi nhả để <strong>gạt hình</strong> trượt êm trong khung.
-            </li>
-            <li>
-              <strong>✊ 1 tay nắm đấm (P3):</strong> Xoay 360° mọi hướng (trái/phải/lên/xuống/chéo)
-              có độ nhạy phi tuyến & trôi mượt.
-            </li>
-            <li>
-              <strong>✋ Xòe 5 ngón (P4):</strong> Rà con trỏ ngắm chọn hình; giữ yên 150 ms để{' '}
-              <strong>phanh dừng tức thì</strong>.
-            </li>
-          </ul>
-          <p className="privacy-note">
-            🔒 Video chỉ xử lý trên máy. Chuột: click chọn, kéo trái xoay, Shift/chuột phải di
-            chuyển & gạt, cuộn zoom.
-          </p>
+      {!fullModeActive ? (
+        <div
+          className={'status-banner status-' + (banner.tone === 'active' ? 'ok' : banner.tone)}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="status-icon" aria-hidden="true">
+            {banner.icon}
+          </span>
+          <span className="status-text">{banner.text}</span>
         </div>
-      </aside>
-    </section>
+      ) : null}
+    </div>
   );
 }
 

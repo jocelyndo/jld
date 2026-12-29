@@ -15,7 +15,7 @@ import type {
 
 type Handedness = 'Left' | 'Right';
 
-export type Engagement = 'idle' | 'two_hand' | 'pinch_move' | 'fist_rotate';
+export type Engagement = 'idle' | 'two_hand' | 'pinch_move' | 'pinch_rotate' | 'fist_rotate';
 
 interface PoseTrack {
   readonly confirmed: PoseKind;
@@ -57,7 +57,7 @@ export interface GestureInternalState {
   readonly hoveredId: ObjectId | null;
   readonly pointer: FilteredPoint | null;
   readonly dragPoint: FilteredPoint | null;
-  readonly fistPoint: FilteredPoint | null;
+  readonly rotatePoint: FilteredPoint | null;
   readonly pinchRatio: number;
   readonly two: TwoHandRef | null;
   readonly pairSeenMs: number | null;
@@ -75,8 +75,8 @@ export interface GestureMachineState extends GestureState {
 export const ENABLE_HOLD_MS = 500;
 export const HOLD_FLICKER_GRACE_MS = 120;
 export const LOST_HAND_GRACE_MS = 250;
-export const PINCH_CONFIRM_MS = 40;
-export const FIST_CONFIRM_MS = 50;
+export const PINCH_CONFIRM_MS = 35;
+export const FIST_CONFIRM_MS = 45;
 export const OPEN_CONFIRM_MS = 60;
 export const NEUTRAL_CONFIRM_MS = 50;
 export const BRAKE_HOLD_MS = 150;
@@ -84,28 +84,29 @@ export const FLICK_WINDOW_MS = 150;
 export const SPIN_WINDOW_MS = 150;
 
 const MS_PER_SECOND = 1000;
-const POINTER_CUTOFF_HZ = 3.2;
-const POINTER_BETA = 0.08;
-const DRAG_CUTOFF_HZ = 3.0;
-const DRAG_BETA = 0.08;
-const FIST_CUTOFF_HZ = 2.8;
-const FIST_BETA = 0.08;
+const POINTER_CUTOFF_HZ = 3.5;
+const POINTER_BETA = 0.09;
+const DRAG_CUTOFF_HZ = 3.4;
+const DRAG_BETA = 0.09;
+const ROTATE_CUTOFF_HZ = 3.0;
+const ROTATE_BETA = 0.09;
 const DEPTH_CUTOFF_HZ = 1.4;
 const DEPTH_BETA = 0.03;
 
-const MOVE_DEADZONE_SCREEN = 0.0012;
+const MOVE_DEADZONE_SCREEN = 0.001;
 const MAX_STEP_SCREEN = 0.35;
 const OPENING_RATIO_DELTA = 0.04;
 const PINCH_OPENING_GUARD_RATIO = 0.44;
-const FLICK_MIN_SPEED = 0.48;
+const FLICK_MIN_SPEED = 0.46;
 const FLICK_MAX_IDLE_MS = 220;
 
-const ROTATE_DEADZONE_PALMS = 0.016;
-const SPIN_MIN_SPEED = 0.55;
+const ROTATE_DEADZONE_PALMS = 0.012;
+const COMFORT_ROTATE_MULTIPLIER = 1.3;
+const SPIN_MIN_SPEED = 0.5;
 const SPIN_MAX_IDLE_MS = 220;
 
 const BRAKE_MAX_DRIFT_PALMS = 0.22;
-const HOVER_STICKY_FACTOR = 1.2;
+const HOVER_STICKY_FACTOR = 1.22;
 
 const TWO_HAND_MIN_SCALE_RATIO = 0.42;
 const TWO_HAND_ACQUIRE_MAX_DIST = 0.95;
@@ -131,7 +132,7 @@ const EMPTY_INTERNAL: GestureInternalState = {
   hoveredId: null,
   pointer: null,
   dragPoint: null,
-  fistPoint: null,
+  rotatePoint: null,
   pinchRatio: 0,
   two: null,
   pairSeenMs: null,
@@ -227,7 +228,6 @@ function filterPoint(
   };
 }
 
-/** Chọn hình trong bán kính từ tính gần con trỏ nhất (có trễ dính chống nhấp nháy ở viền). */
 function pickMagneticTarget(
   point: ScreenPoint,
   targets: readonly SceneTarget[] | undefined,
@@ -307,7 +307,7 @@ function releaseCurrent(
       commands.push({ kind: 'flick', id: targetId, vx: vel.vx, vy: vel.vy });
       nextKind = 'flick';
     }
-  } else if (emitInertia && s.engagement === 'fist_rotate') {
+  } else if (emitInertia && (s.engagement === 'fist_rotate' || s.engagement === 'pinch_rotate')) {
     const vel = computeWindowVelocity(s.rotateTrail, nowMs, SPIN_WINDOW_MS, SPIN_MAX_IDLE_MS);
     if (vel && Math.hypot(vel.vx, vel.vy) >= SPIN_MIN_SPEED) {
       commands.push(
@@ -328,7 +328,7 @@ function releaseCurrent(
     pinching: false,
     targetId: null,
     dragPoint: null,
-    fistPoint: null,
+    rotatePoint: null,
     two: null,
     pairSeenMs: null,
     dragTrail: [],
@@ -388,7 +388,13 @@ function updateTwoHandTransform(
               rotation,
               factor,
             }
-          : { kind: 'transform', panX: moved ? panX : 0, panY: moved ? panY : 0, rotation, factor },
+          : {
+              kind: 'transform',
+              panX: moved ? panX : 0,
+              panY: moved ? panY : 0,
+              rotation,
+              factor,
+            },
       );
     }
   }
@@ -438,7 +444,13 @@ function updatePinchMove(
     };
   }
 
-  commands.push({ kind: 'move', id: targetId, dx, dy });
+  commands.push({
+    kind: 'move',
+    id: targetId,
+    dx,
+    dy,
+    to: { x: next.x.x, y: next.y.x },
+  });
   const sample: VelocitySample = { t: nowMs, dx, dy, dtMs };
   return {
     ...base,
@@ -446,19 +458,21 @@ function updatePinchMove(
   };
 }
 
-function updateFistRotate(
+function updateOmnidirectionalRotate(
   s: GestureInternalState,
-  hand: HandMetrics,
+  sourcePoint: ScreenPoint,
+  palmScale: number,
   targetId: ObjectId | null,
+  gestureKind: 'fist_rotate' | 'pinch_rotate',
   nowMs: number,
   commands: Command[],
 ): GestureInternalState {
-  const prev = s.fistPoint;
-  const next = filterPoint(prev, hand.palmCenter, nowMs, FIST_CUTOFF_HZ, FIST_BETA);
+  const prev = s.rotatePoint;
+  const next = filterPoint(prev, sourcePoint, nowMs, ROTATE_CUTOFF_HZ, ROTATE_BETA);
   const base: GestureInternalState = {
     ...s,
-    fistPoint: next,
-    gestureKind: 'fist_rotate',
+    rotatePoint: next,
+    gestureKind,
   };
   if (!prev) {
     return base;
@@ -468,7 +482,7 @@ function updateFistRotate(
   const dy = next.y.x - prev.y.x;
   const dtMs = Math.max(1, nowMs - prev.x.t);
   const dist = Math.hypot(dx, dy);
-  if (dist / hand.palmScale < ROTATE_DEADZONE_PALMS || dist > MAX_STEP_SCREEN) {
+  if (dist / palmScale < ROTATE_DEADZONE_PALMS || dist > MAX_STEP_SCREEN) {
     return {
       ...base,
       rotateTrail: [
@@ -478,8 +492,8 @@ function updateFistRotate(
     };
   }
 
-  const speedPalmsPerSec = (dist * MS_PER_SECOND) / dtMs / hand.palmScale;
-  const gain = angularGain(speedPalmsPerSec);
+  const speedPalmsPerSec = (dist * MS_PER_SECOND) / dtMs / palmScale;
+  const gain = angularGain(speedPalmsPerSec) * COMFORT_ROTATE_MULTIPLIER;
   const scaledDx = dx * gain;
   const scaledDy = dy * gain;
   commands.push(
@@ -494,7 +508,13 @@ function updateFistRotate(
   };
 }
 
-/** Máy trạng thái cử chỉ Holo-UI 4 ưu tiên cứng: (P1) 2 tay chụm > (P2) 1 tay chụm cầm/gạt > (P3) nắm đấm xoay 360° > (P4) xòe 5 ngón rà/phanh. */
+/**
+ * Máy trạng thái Holo-UI tách bạch & tối ưu độ dễ dùng:
+ * (P1) 2 tay chụm -> Zoom + xoay trục 2 tay
+ * (P2) 1 tay chụm TRÚNG hình -> Cầm dính 1:1 & Gạt; chụm NGOÀI hình -> Xoay 360° cực nhạy
+ * (P3) 1 tay nắm đấm bất kỳ đâu -> Xoay 360° mọi hướng (chống che khớp)
+ * (P4) Xòe 5 ngón -> Rà chọn từ tính & giữ yên >= 150ms để Phanh dừng tức thì
+ */
 export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
   const nowMs = frame.timestampMs;
   const prev = state.internal ?? EMPTY_INTERNAL;
@@ -507,7 +527,6 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
   const primary = hands[0];
   const secondary = hands[1];
 
-  // Mất dấu tay: giữ êm tối đa 250ms, quá hạn thì nhả mềm không văng/giật hình.
   if (!primary) {
     const lostForMs = prev.lastSeenMs === null ? 0 : nowMs - prev.lastSeenMs;
     if (!state.active || lostForMs > LOST_HAND_GRACE_MS) {
@@ -541,7 +560,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
           ...prev,
           lastTimestampMs: nowMs,
           dragPoint: null,
-          fistPoint: null,
+          rotatePoint: null,
           two: null,
           brakeAnchor: null,
           stillSinceMs: null,
@@ -563,7 +582,6 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     lastSeenMs: nowMs,
   };
 
-  // Chế độ đứng lớp (nếu startActive = false): xòe tay giữ 0,5s để bật điều khiển.
   if (!state.active) {
     if (primary.info.pose === 'open') {
       const since = s.holdSinceMs ?? nowMs;
@@ -624,7 +642,6 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
 
   const activeFallbackId: ObjectId | null = frame.activeObjectId ?? frame.targets?.[0]?.id ?? null;
 
-  // Cập nhật tọa độ con trỏ mượt (ưu tiên đầu ngón trỏ khi xòe/none, tâm chụm khi pinch).
   const rawPointer =
     primary.track.confirmed === 'pinch' ? primary.info.pinchPoint : primary.info.indexTip;
   const nextPointer = filterPoint(s.pointer, rawPointer, nowMs, POINTER_CUTOFF_HZ, POINTER_BETA);
@@ -637,7 +654,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     secondary.track.confirmed === 'pinch' &&
     isValidTwoHandPair(primary.info, secondary.info, s.engagement === 'two_hand');
 
-  // --- (P1) 2 TAY CÙNG CHỤM: Phóng to / Thu nhỏ + Xoay 3D trục 2 tay ---
+  // --- (P1) 2 TAY CÙNG CHỤM: Phóng to/Thu nhỏ + Xoay trục 2 tay ---
   if (bothPinch && secondary !== undefined) {
     const left = primary.key === 'Left' ? primary : secondary;
     const right = primary.key === 'Left' ? secondary : primary;
@@ -681,7 +698,6 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     return { state: { ...state, internal: updated }, commands };
   }
 
-  // Nếu vừa rời 2 tay chụm: giữ 1 khoảng ngắn nếu 1 tay mất dấu tạm, ngược lại nhả và khóa chống kéo nhầm.
   if (s.engagement === 'two_hand') {
     if (secondary === undefined && nowMs - (s.pairSeenMs ?? nowMs) <= LOST_HAND_GRACE_MS) {
       return { state: { ...state, internal: { ...s, two: null } }, commands };
@@ -689,52 +705,85 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     s = releaseCurrent(s, nowMs, commands, false, true);
   }
 
-  // Mở khóa lockout ngay khi tay không còn giữ chụm.
   if (s.lockout && primary.track.confirmed !== 'pinch') {
     s = { ...s, lockout: false };
   }
 
-  // --- (P2) 1 TAY CHỤM: Bám đúng hình đang hover (hoặc gần nhất) -> Cầm & Di chuyển -> Nhả nhanh Gạt hình ---
+  // --- (P2) 1 TAY CHỤM: Trúng hình -> Cầm dính 1:1 & Gạt; Ngoài khoảng trống -> Xoay 360° ---
   if (!s.lockout && primary.track.confirmed === 'pinch') {
-    if (s.engagement !== 'pinch_move') {
+    if (s.engagement !== 'pinch_move' && s.engagement !== 'pinch_rotate') {
       s = releaseCurrent(s, nowMs, commands, false, false);
-      const picked =
-        pickMagneticTarget(primary.info.pinchPoint, frame.targets, s.hoveredId) ??
-        s.hoveredId ??
-        activeFallbackId;
-      if (picked !== null) {
-        commands.push({ kind: 'select', id: picked });
-        commands.push({ kind: 'brake', id: picked });
-        commands.push({ kind: 'grab', id: picked, points: [primary.info.pinchPoint] });
+      const directHit = pickMagneticTarget(primary.info.pinchPoint, frame.targets, s.hoveredId);
+      const hasTargets = (frame.targets?.length ?? 0) > 0;
+
+      if (directHit !== null || !hasTargets) {
+        const picked = directHit ?? s.hoveredId ?? activeFallbackId;
+        if (picked !== null) {
+          commands.push({ kind: 'select', id: picked });
+          commands.push({ kind: 'brake', id: picked });
+          commands.push({ kind: 'grab', id: picked, points: [primary.info.pinchPoint] });
+        } else {
+          commands.push({ kind: 'brake' });
+          commands.push({ kind: 'grab', points: [primary.info.pinchPoint] });
+        }
+        s = {
+          ...s,
+          engagement: 'pinch_move',
+          pinching: true,
+          targetId: picked,
+          hoveredId: picked,
+          dragPoint: null,
+          dragTrail: [],
+          pinchRatio: primary.info.pinchRatio,
+          brakeAnchor: null,
+          stillSinceMs: null,
+          brakeLatched: false,
+        };
       } else {
-        commands.push({ kind: 'brake' });
-        commands.push({ kind: 'grab', points: [primary.info.pinchPoint] });
+        const rotateId = activeFallbackId;
+        if (rotateId !== null) {
+          commands.push({ kind: 'brake', id: rotateId });
+          commands.push({ kind: 'grab', id: rotateId, points: [primary.info.pinchPoint] });
+        } else {
+          commands.push({ kind: 'brake' });
+        }
+        s = {
+          ...s,
+          engagement: 'pinch_rotate',
+          pinching: true,
+          targetId: rotateId,
+          rotatePoint: null,
+          rotateTrail: [],
+          pinchRatio: primary.info.pinchRatio,
+          brakeAnchor: null,
+          stillSinceMs: null,
+          brakeLatched: false,
+        };
       }
-      s = {
-        ...s,
-        engagement: 'pinch_move',
-        pinching: true,
-        targetId: picked,
-        hoveredId: picked,
-        dragPoint: null,
-        dragTrail: [],
-        pinchRatio: primary.info.pinchRatio,
-        brakeAnchor: null,
-        stillSinceMs: null,
-        brakeLatched: false,
-      };
+    }
+
+    if (s.engagement === 'pinch_rotate') {
+      const updated = updateOmnidirectionalRotate(
+        s,
+        primary.info.pinchPoint,
+        primary.info.palmScale,
+        s.targetId,
+        'pinch_rotate',
+        nowMs,
+        commands,
+      );
+      return { state: { ...state, internal: updated }, commands };
     }
 
     const updated = updatePinchMove(s, primary.info, s.targetId, nowMs, commands);
     return { state: { ...state, internal: updated }, commands };
   }
 
-  // Nếu vừa thả chụm 1 tay -> nhả và tính vận tốc GẠT HÌNH (flick).
-  if (s.engagement === 'pinch_move') {
+  if (s.engagement === 'pinch_move' || s.engagement === 'pinch_rotate') {
     s = releaseCurrent(s, nowMs, commands, true, false);
   }
 
-  // --- (P3) 1 TAY NẮM ĐẤM (FIST): Xoay 360° mọi hướng bằng Arcball Quaternion + Clutching + Quán tính ---
+  // --- (P3) 1 TAY NẮM ĐẤM (FIST): Xoay 360° mọi hướng ở bất kỳ đâu ---
   if (primary.track.confirmed === 'fist') {
     if (s.engagement !== 'fist_rotate') {
       s = releaseCurrent(s, nowMs, commands, false, false);
@@ -751,7 +800,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
         engagement: 'fist_rotate',
         pinching: false,
         targetId: rotateId,
-        fistPoint: null,
+        rotatePoint: null,
         rotateTrail: [],
         brakeAnchor: null,
         stillSinceMs: null,
@@ -759,16 +808,23 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
       };
     }
 
-    const updated = updateFistRotate(s, primary.info, s.targetId, nowMs, commands);
+    const updated = updateOmnidirectionalRotate(
+      s,
+      primary.info.palmCenter,
+      primary.info.palmScale,
+      s.targetId,
+      'fist_rotate',
+      nowMs,
+      commands,
+    );
     return { state: { ...state, internal: updated }, commands };
   }
 
-  // Nếu vừa mở nắm đấm -> nhả và để lại quán tính xoay trôi mượt.
   if (s.engagement === 'fist_rotate') {
     s = releaseCurrent(s, nowMs, commands, true, false);
   }
 
-  // --- (P4) XÒE 5 NGÓN (OPEN PALM) / RÀ NGẮM: Hover chọn hình + Giữ yên >= 150ms phanh dừng tức thì ---
+  // --- (P4) XÒE 5 NGÓN: Rà chọn hình từ tính & giữ yên >= 150ms phanh dừng tức thì ---
   const hoveredId = pickMagneticTarget(pointerPos, frame.targets, s.hoveredId);
   commands.push({ kind: 'hover', id: hoveredId, point: pointerPos });
 

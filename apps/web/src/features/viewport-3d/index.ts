@@ -28,6 +28,8 @@ export interface HoloSceneViewport {
   readonly resetScene: () => void;
   readonly selectShape: (id: ObjectId) => void;
   readonly pickAtClientPoint: (clientX: number, clientY: number) => ObjectId | null;
+  readonly setPointerHint: (point: ScreenPoint | null) => void;
+  readonly setStudioFloorVisible: (visible: boolean) => void;
   readonly getProjectedTargets: () => readonly SceneTarget[];
   readonly getSnapshot: () => SceneSnapshot;
   readonly getActiveScreenCenter: () => ScreenPoint | null;
@@ -42,29 +44,34 @@ const CAMERA_FOV_DEG = 44;
 const CAMERA_NEAR = 0.1;
 const CAMERA_FAR = 60;
 const CAMERA_Z = 6.2;
-const CAMERA_Y = 0.25;
+const CAMERA_Y = 0.2;
+const FLOOR_Y = -1.78;
 
 const DEFAULT_ROT_X = 0.34;
 const DEFAULT_ROT_Y = -0.58;
-const ROTATE_GAIN_RAD = 4.6;
-const SPIN_GAIN_RAD_S = 3.2;
-const MAX_SPIN_RAD_S = 9.0;
-const SPIN_DAMPING = 1.15;
+const ROTATE_GAIN_RAD = 5.4;
+const SPIN_GAIN_RAD_S = 3.4;
+const MAX_SPIN_RAD_S = 9.5;
+const SPIN_DAMPING = 1.1;
 const SPIN_STOP_EPSILON = 0.015;
 
-const POS_DAMPING = 24;
-const ROT_DAMPING = 28;
-const SCALE_DAMPING = 20;
-const SLIDE_DAMPING = 2.6;
+const POS_DAMPING = 28;
+const ROT_DAMPING = 30;
+const SCALE_DAMPING = 22;
+const PULSE_DECAY_RATE = 10;
+const GRAB_SCALE_BOOST = 0.065;
+const PROXIMITY_RADIUS = 0.32;
+
+const SLIDE_DAMPING = 2.5;
 const SLIDE_STOP_EPSILON = 0.02;
-const FLICK_VELOCITY_GAIN = 5.4;
-const MAX_SLIDE_SPEED = 11.0;
+const FLICK_VELOCITY_GAIN = 5.6;
+const MAX_SLIDE_SPEED = 11.5;
 const BOUNDARY_BOUNCE = 0.45;
-const BOUNDARY_MARGIN = 0.65;
+const BOUNDARY_MARGIN = 0.62;
 
 const MIN_SCALE = 0.42;
-const MAX_SCALE = 2.4;
-const MAGNETIC_BASE_RADIUS = 0.14;
+const MAX_SCALE = 2.5;
+const MAGNETIC_BASE_RADIUS = 0.145;
 const MAX_DT_SEC = 0.05;
 const FPS_WINDOW_MS = 400;
 
@@ -74,9 +81,9 @@ const SPAWN_SLOTS: readonly (readonly [number, number])[] = [
   [1.95, 0.15],
   [-1.15, 1.15],
   [1.15, 1.15],
-  [-2.05, -0.95],
-  [2.05, -0.95],
-  [0, -1.05],
+  [-2.05, -0.85],
+  [2.05, -0.85],
+  [0, -0.95],
 ];
 
 const SHAPE_LABELS: Readonly<Record<ShapeKind, string>> = {
@@ -99,8 +106,10 @@ const THEME_PALETTE = {
     ringActive: 0x5bd68a,
     ringHover: 0x4cc9f0,
     ringGrab: 0xffc857,
+    gridMain: 0x2a3f63,
+    gridSub: 0x18253d,
     badgeText: '#EEF2FF',
-    badgeBg: 'rgba(14, 19, 32, 0.85)',
+    badgeBg: 'rgba(14, 19, 32, 0.86)',
   },
   light: {
     edgeIdle: 0x1e293b,
@@ -113,8 +122,10 @@ const THEME_PALETTE = {
     ringActive: 0x146c3a,
     ringHover: 0x0284c7,
     ringGrab: 0xb45309,
+    gridMain: 0x94a3b8,
+    gridSub: 0xdbe4ef,
     badgeText: '#17202E',
-    badgeBg: 'rgba(255, 255, 255, 0.92)',
+    badgeBg: 'rgba(255, 255, 255, 0.94)',
   },
 } as const;
 
@@ -129,21 +140,47 @@ interface ShapeEntity {
   readonly edgeMaterial: THREE.LineBasicMaterial;
   readonly ringMesh: THREE.Mesh;
   readonly ringMaterial: THREE.MeshBasicMaterial;
+  readonly contactOrb: THREE.Mesh;
+  readonly contactOrbMaterial: THREE.MeshBasicMaterial;
+  readonly shadowMesh: THREE.Mesh;
+  readonly shadowMaterial: THREE.MeshBasicMaterial;
   readonly badgeSprite: THREE.Sprite;
   readonly badgeMaterial: THREE.SpriteMaterial;
   readonly geometries: THREE.BufferGeometry[];
   readonly materials: THREE.Material[];
   readonly position: THREE.Vector3;
   readonly targetPosition: THREE.Vector3;
+  readonly grabOffset: THREE.Vector3;
   readonly velocity: THREE.Vector3;
   readonly quaternion: THREE.Quaternion;
   readonly targetQuaternion: THREE.Quaternion;
   readonly angularVelocity: THREE.Vector2;
+  hasGrabAnchor: boolean;
+  grabPulse: number;
+  proximity: number;
   scale: number;
   targetScale: number;
   hovered: boolean;
   selected: boolean;
   grabbed: boolean;
+}
+
+function createShadowTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
+    grad.addColorStop(0, 'rgba(6, 12, 26, 0.55)');
+    grad.addColorStop(0.55, 'rgba(6, 12, 26, 0.22)');
+    grad.addColorStop(1, 'rgba(6, 12, 26, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function createBadgeTexture(
@@ -216,7 +253,7 @@ function buildShapeGeometry(kind: ShapeKind): THREE.BufferGeometry {
   return new THREE.OctahedronGeometry(0.82, 0);
 }
 
-/** Tạo không gian đa vật thể 3D Hologram (Three.js ngoài React state) chạy 60–144 FPS với giảm chấn mượt. */
+/** Không gian đa vật thể 3D Hologram có bóng sàn động, bám cầm 1:1, hào quang tiếp cận và giảm chấn 144 FPS. */
 export function createHoloScene(
   container: HTMLElement,
   initialTheme: ViewportTheme,
@@ -239,17 +276,31 @@ export function createHoloScene(
   renderer.domElement.style.height = '100%';
   container.replaceChildren(renderer.domElement);
 
-  const ambientLight = new THREE.AmbientLight(0xffffff, 0.92);
-  const keyLight = new THREE.DirectionalLight(0xffffff, 0.8);
-  keyLight.position.set(4, 6, 5);
-  const rimLight = new THREE.DirectionalLight(0x4cc9f0, 0.45);
+  const ambientLight = new THREE.AmbientLight(0xffffff, 0.94);
+  const keyLight = new THREE.DirectionalLight(0xffffff, 0.84);
+  keyLight.position.set(4, 6.5, 5);
+  const rimLight = new THREE.DirectionalLight(0x4cc9f0, 0.48);
   rimLight.position.set(-4, -2, -3);
   scene.add(ambientLight, keyLight, rimLight);
 
   let theme: ViewportTheme = initialTheme;
+  let floorVisible = true;
+  let floorGrid = new THREE.GridHelper(
+    14,
+    24,
+    THEME_PALETTE[theme].gridMain,
+    THEME_PALETTE[theme].gridSub,
+  );
+  floorGrid.position.y = FLOOR_Y - 0.01;
+  scene.add(floorGrid);
+
+  const sharedShadowTexture = createShadowTexture();
+  const sharedShadowGeom = new THREE.PlaneGeometry(2.1, 2.1);
+
   let nextSeq = 1;
   let activeId: ObjectId | null = null;
   let hoveredId: ObjectId | null = null;
+  let pointerHint: ScreenPoint | null = null;
   const entities: ShapeEntity[] = [];
 
   const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -274,6 +325,11 @@ export function createHoloScene(
     const halfH = Math.tan(vFovRad / 2) * CAMERA_Z;
     const halfW = halfH * Math.max(0.5, camera.aspect);
     return { halfW, halfH };
+  };
+
+  const screenToWorldAtZ0 = (pt: ScreenPoint): THREE.Vector3 => {
+    const { halfW, halfH } = getVisibleHalfExtents();
+    return new THREE.Vector3((pt.x * 2 - 1) * halfW, (1 - pt.y * 2) * halfH, 0);
   };
 
   const getSnapshot = (): SceneSnapshot => ({
@@ -310,31 +366,32 @@ export function createHoloScene(
   const updateEntityVisuals = (entity: ShapeEntity, timeSec: number): void => {
     const pal = THEME_PALETTE[theme];
     const pulse = reducedMotionQuery.matches ? 1 : 0.88 + 0.12 * Math.sin(timeSec * 4.5);
+    const proxBoost = entity.proximity * 0.1;
 
     if (entity.grabbed) {
       entity.edgeMaterial.color.setHex(pal.edgeGrab);
       entity.faceMaterial.color.setHex(pal.faceGrab);
-      entity.faceMaterial.opacity = 0.28;
+      entity.faceMaterial.opacity = 0.3;
       entity.ringMaterial.color.setHex(pal.ringGrab);
-      entity.ringMaterial.opacity = 0.9 * pulse;
+      entity.ringMaterial.opacity = 0.92 * pulse;
       entity.ringMesh.visible = true;
       entity.badgeSprite.visible = true;
     } else if (entity.selected) {
       entity.edgeMaterial.color.setHex(pal.edgeActive);
       entity.faceMaterial.color.setHex(pal.faceActive);
-      entity.faceMaterial.opacity = entity.hovered ? 0.24 : 0.17;
+      entity.faceMaterial.opacity = (entity.hovered ? 0.24 : 0.17) + proxBoost;
       entity.ringMaterial.color.setHex(pal.ringActive);
-      entity.ringMaterial.opacity = 0.72 * pulse;
+      entity.ringMaterial.opacity = Math.min(0.95, (0.7 + entity.proximity * 0.25) * pulse);
       entity.ringMesh.visible = true;
       entity.badgeSprite.visible = true;
-    } else if (entity.hovered) {
+    } else if (entity.hovered || entity.proximity > 0.35) {
       entity.edgeMaterial.color.setHex(pal.edgeHover);
       entity.faceMaterial.color.setHex(pal.faceActive);
-      entity.faceMaterial.opacity = 0.22;
+      entity.faceMaterial.opacity = 0.14 + proxBoost;
       entity.ringMaterial.color.setHex(pal.ringHover);
-      entity.ringMaterial.opacity = 0.55 * pulse;
+      entity.ringMaterial.opacity = Math.min(0.75, (0.35 + entity.proximity * 0.4) * pulse);
       entity.ringMesh.visible = true;
-      entity.badgeSprite.visible = true;
+      entity.badgeSprite.visible = entity.hovered;
     } else {
       entity.edgeMaterial.color.setHex(pal.edgeIdle);
       entity.faceMaterial.color.setHex(pal.faceIdle);
@@ -342,6 +399,14 @@ export function createHoloScene(
       entity.ringMesh.visible = false;
       entity.badgeSprite.visible = false;
     }
+
+    // Bóng đổ sàn mềm biến thiên theo độ cao vật thể -> cảm giác chiều sâu & trọng lượng thật
+    const heightAboveFloor = Math.max(0.1, entity.position.y - FLOOR_Y);
+    const shadowScale = Math.max(0.45, (1.35 - heightAboveFloor * 0.22) * entity.scale);
+    const shadowOpacity = Math.max(0.12, Math.min(0.68, 0.72 - heightAboveFloor * 0.18));
+    entity.shadowMesh.position.set(entity.position.x, FLOOR_Y, entity.position.z);
+    entity.shadowMesh.scale.set(shadowScale, shadowScale, 1);
+    entity.shadowMaterial.opacity = shadowOpacity;
   };
 
   const setActive = (id: ObjectId | null): void => {
@@ -388,7 +453,7 @@ export function createHoloScene(
       opacity: 0.17,
       side: THREE.DoubleSide,
       depthWrite: false,
-      shininess: 55,
+      shininess: 60,
     });
     materials.push(faceMaterial);
     const hitMesh = new THREE.Mesh(meshGeom, faceMaterial);
@@ -404,8 +469,7 @@ export function createHoloScene(
     materials.push(edgeMaterial);
     body.add(new THREE.LineSegments(edgeGeom, edgeMaterial));
 
-    // Vòng chân đế Hologram
-    const ringGeom = new THREE.RingGeometry(0.78, 0.88, 48);
+    const ringGeom = new THREE.RingGeometry(0.78, 0.9, 48);
     geometries.push(ringGeom);
     const ringMaterial = new THREE.MeshBasicMaterial({
       color: pal.ringActive,
@@ -420,7 +484,31 @@ export function createHoloScene(
     ringMesh.position.y = -0.92;
     root.add(ringMesh);
 
-    // Nhãn tên Hologram nổi phía trên hình
+    // Điểm neo 3D sáng trên bề mặt ngay chỗ tay chạm vào hình
+    const orbGeom = new THREE.SphereGeometry(0.085, 16, 16);
+    geometries.push(orbGeom);
+    const contactOrbMaterial = new THREE.MeshBasicMaterial({
+      color: pal.edgeGrab,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+    });
+    materials.push(contactOrbMaterial);
+    const contactOrb = new THREE.Mesh(orbGeom, contactOrbMaterial);
+    contactOrb.visible = false;
+    body.add(contactOrb);
+
+    const shadowMaterial = new THREE.MeshBasicMaterial({
+      map: sharedShadowTexture,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    materials.push(shadowMaterial);
+    const shadowMesh = new THREE.Mesh(sharedShadowGeom, shadowMaterial);
+    shadowMesh.rotation.x = -Math.PI / 2;
+    scene.add(shadowMesh);
+
     const badgeTexture = createBadgeTexture(label, pal.badgeText, pal.badgeBg, '#4CC9F0');
     const badgeMaterial = new THREE.SpriteMaterial({
       map: badgeTexture,
@@ -450,16 +538,24 @@ export function createHoloScene(
       edgeMaterial,
       ringMesh,
       ringMaterial,
+      contactOrb,
+      contactOrbMaterial,
+      shadowMesh,
+      shadowMaterial,
       badgeSprite,
       badgeMaterial,
       geometries,
       materials,
       position: startPos.clone(),
       targetPosition: startPos.clone(),
+      grabOffset: new THREE.Vector3(),
       velocity: new THREE.Vector3(),
       quaternion: defaultQuat.clone(),
       targetQuaternion: defaultQuat.clone(),
       angularVelocity: new THREE.Vector2(),
+      hasGrabAnchor: false,
+      grabPulse: 0,
+      proximity: 0,
       scale: 1,
       targetScale: 1,
       hovered: false,
@@ -474,6 +570,7 @@ export function createHoloScene(
 
   const disposeEntity = (entity: ShapeEntity): void => {
     scene.remove(entity.root);
+    scene.remove(entity.shadowMesh);
     entity.badgeMaterial.map?.dispose();
     for (const g of entity.geometries) {
       g.dispose();
@@ -515,6 +612,8 @@ export function createHoloScene(
       entity.angularVelocity.set(0, 0);
       entity.targetScale = 1;
       entity.grabbed = false;
+      entity.hasGrabAnchor = false;
+      entity.contactOrb.visible = false;
     });
   };
 
@@ -531,6 +630,25 @@ export function createHoloScene(
     trackAxis.set(dy / len, dx / len, 0);
     deltaQuat.setFromAxisAngle(trackAxis, len * radPerUnit);
     entity.targetQuaternion.premultiply(deltaQuat).normalize();
+  };
+
+  const rebuildFloorGrid = (): void => {
+    scene.remove(floorGrid);
+    floorGrid.geometry.dispose();
+    if (Array.isArray(floorGrid.material)) {
+      floorGrid.material.forEach((m) => m.dispose());
+    } else {
+      floorGrid.material.dispose();
+    }
+    floorGrid = new THREE.GridHelper(
+      14,
+      24,
+      THEME_PALETTE[theme].gridMain,
+      THEME_PALETTE[theme].gridSub,
+    );
+    floorGrid.position.y = FLOOR_Y - 0.01;
+    floorGrid.visible = floorVisible;
+    scene.add(floorGrid);
   };
 
   const resize = (): void => {
@@ -571,7 +689,6 @@ export function createHoloScene(
     const timeSec = nowMs / 1000;
 
     for (const entity of entities) {
-      // Quán tính trượt (Gạt hình) + bật mềm tại biên vùng nhìn
       if (!reduceMotion && entity.velocity.lengthSq() > SLIDE_STOP_EPSILON * SLIDE_STOP_EPSILON) {
         entity.targetPosition.addScaledVector(entity.velocity, dt);
         entity.velocity.multiplyScalar(Math.exp(-SLIDE_DAMPING * dt));
@@ -596,7 +713,6 @@ export function createHoloScene(
         entity.targetPosition.y = Math.min(limitY, Math.max(-limitY, entity.targetPosition.y));
       }
 
-      // Quán tính xoay 360° mọi hướng (Arcball)
       if (!reduceMotion && entity.angularVelocity.length() > SPIN_STOP_EPSILON) {
         rotateEntityByDrag(entity, entity.angularVelocity.x * dt, entity.angularVelocity.y * dt, 1);
         entity.angularVelocity.multiplyScalar(Math.exp(-SPIN_DAMPING * dt));
@@ -604,16 +720,34 @@ export function createHoloScene(
         entity.angularVelocity.set(0, 0);
       }
 
-      // Nội suy mượt 60–144 FPS độc lập nhịp đầu vào
       entity.position.lerp(entity.targetPosition, posAlpha);
       entity.root.position.copy(entity.position);
 
       entity.quaternion.slerp(entity.targetQuaternion, rotAlpha);
       entity.body.quaternion.copy(entity.quaternion);
 
+      if (entity.grabPulse > 0.005) {
+        entity.grabPulse *= Math.exp(-PULSE_DECAY_RATE * dt);
+      } else {
+        entity.grabPulse = 0;
+      }
+
       if (Math.abs(entity.targetScale - entity.scale) > 1e-4) {
         entity.scale += (entity.targetScale - entity.scale) * scaleAlpha;
-        entity.root.scale.setScalar(entity.scale);
+      }
+      const visualScale =
+        entity.scale * (1 + (reduceMotion ? 0 : entity.grabPulse * GRAB_SCALE_BOOST));
+      entity.root.scale.setScalar(visualScale);
+
+      // Tính hào quang tiếp cận theo khoảng cách từ con trỏ tay tới tâm chiếu hình
+      if (pointerHint) {
+        projVec.copy(entity.position).project(camera);
+        const sx = (projVec.x + 1) / 2;
+        const sy = (1 - projVec.y) / 2;
+        const dist = Math.hypot(pointerHint.x - sx, pointerHint.y - sy);
+        entity.proximity = Math.max(0, 1 - dist / PROXIMITY_RADIUS);
+      } else {
+        entity.proximity = 0;
       }
 
       updateEntityVisuals(entity, timeSec);
@@ -622,7 +756,6 @@ export function createHoloScene(
     renderer.render(scene, camera);
   };
 
-  // Khởi tạo sẵn 2 hình mẫu đẹp để trải nghiệm đa vật thể ngay lập tức
   addShape('pyramid');
   addShape('cube');
   setActive(entities[0]?.id ?? null);
@@ -638,6 +771,15 @@ export function createHoloScene(
       if (entities.some((e) => e.id === id)) {
         setActive(id);
       }
+    },
+
+    setPointerHint(point: ScreenPoint | null): void {
+      pointerHint = point;
+    },
+
+    setStudioFloorVisible(visible: boolean): void {
+      floorVisible = visible;
+      floorGrid.visible = visible;
     },
 
     pickAtClientPoint(clientX: number, clientY: number): ObjectId | null {
@@ -667,7 +809,7 @@ export function createHoloScene(
           id: entity.id,
           x: (projVec.x + 1) / 2,
           y: (1 - projVec.y) / 2,
-          radius: Math.min(0.24, Math.max(0.1, MAGNETIC_BASE_RADIUS * entity.scale)),
+          radius: Math.min(0.24, Math.max(0.11, MAGNETIC_BASE_RADIUS * entity.scale)),
         };
       });
     },
@@ -697,8 +839,24 @@ export function createHoloScene(
           if (entity) {
             setActive(entity.id);
             entity.grabbed = true;
+            entity.grabPulse = 1;
             entity.velocity.set(0, 0, 0);
             entity.angularVelocity.set(0, 0);
+            const firstPt = cmd.points[0];
+            if (firstPt) {
+              const worldPt = screenToWorldAtZ0(firstPt);
+              entity.grabOffset.copy(entity.position).sub(worldPt);
+              entity.hasGrabAnchor = true;
+
+              // Gắn điểm neo sáng ngay tại chỗ chạm trên bề mặt khối
+              ndcVec.set(firstPt.x * 2 - 1, 1 - firstPt.y * 2);
+              raycaster.setFromCamera(ndcVec, camera);
+              const hit = raycaster.intersectObject(entity.hitMesh, false)[0];
+              if (hit) {
+                entity.contactOrb.position.copy(entity.body.worldToLocal(hit.point.clone()));
+                entity.contactOrb.visible = true;
+              }
+            }
           }
           return;
         }
@@ -706,6 +864,8 @@ export function createHoloScene(
           for (const e of entities) {
             if (!cmd.id || e.id === cmd.id) {
               e.grabbed = false;
+              e.hasGrabAnchor = false;
+              e.contactOrb.visible = false;
             }
           }
           return;
@@ -714,8 +874,17 @@ export function createHoloScene(
           const entity = findEntity(cmd.id);
           if (entity) {
             entity.velocity.set(0, 0, 0);
-            entity.targetPosition.x += cmd.dx * (halfW * 2);
-            entity.targetPosition.y -= cmd.dy * (halfH * 2);
+            if (cmd.to && entity.hasGrabAnchor) {
+              const worldTo = screenToWorldAtZ0(cmd.to);
+              entity.targetPosition.set(
+                worldTo.x + entity.grabOffset.x,
+                worldTo.y + entity.grabOffset.y,
+                0,
+              );
+            } else {
+              entity.targetPosition.x += cmd.dx * (halfW * 2);
+              entity.targetPosition.y -= cmd.dy * (halfH * 2);
+            }
           }
           return;
         }
@@ -723,6 +892,8 @@ export function createHoloScene(
           const entity = findEntity(cmd.id);
           if (entity && !reducedMotionQuery.matches) {
             entity.grabbed = false;
+            entity.hasGrabAnchor = false;
+            entity.contactOrb.visible = false;
             entity.velocity
               .set(cmd.vx * FLICK_VELOCITY_GAIN, -cmd.vy * FLICK_VELOCITY_GAIN, 0)
               .clampLength(0, MAX_SLIDE_SPEED);
@@ -789,6 +960,7 @@ export function createHoloScene(
 
     setTheme(nextTheme: ViewportTheme): void {
       theme = nextTheme;
+      rebuildFloorGrid();
       const pal = THEME_PALETTE[theme];
       for (const entity of entities) {
         entity.badgeMaterial.map?.dispose();
@@ -819,6 +991,15 @@ export function createHoloScene(
         disposeEntity(entity);
       }
       entities.length = 0;
+      scene.remove(floorGrid);
+      floorGrid.geometry.dispose();
+      if (Array.isArray(floorGrid.material)) {
+        floorGrid.material.forEach((m) => m.dispose());
+      } else {
+        floorGrid.material.dispose();
+      }
+      sharedShadowGeom.dispose();
+      sharedShadowTexture.dispose();
       renderer.dispose();
       container.replaceChildren();
     },

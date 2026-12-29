@@ -9,7 +9,8 @@ import {
   type SceneTarget,
 } from '../../packages/gesture-engine/src/index';
 
-export type SyntheticPose = 'open' | 'open_tilted' | 'fist' | 'pinch' | 'pinch_curled' | 'none';
+export type SyntheticPose =
+  'open' | 'open_tilted' | 'fist' | 'fist_occluded' | 'pinch' | 'pinch_curled' | 'none';
 
 export function makeHandLandmarks(
   pose: SyntheticPose,
@@ -74,6 +75,21 @@ export function makeHandLandmarks(
     set(18, 0.52, -0.05);
     set(19, 0.46, 0.2);
     set(20, 0.42, 0.4);
+  } else if (pose === 'fist_occluded') {
+    // Nắm đấm khi xoay cổ tay làm ngón út hơi bị ước lượng lệch ra ngoài (che khớp thực tế)
+    set(4, -0.15, 0.3);
+    set(6, -0.35, -0.2);
+    set(7, -0.3, 0.15);
+    set(8, -0.22, 0.32);
+    set(10, 0, -0.22);
+    set(11, 0, 0.15);
+    set(12, 0, 0.35);
+    set(14, 0.3, -0.18);
+    set(15, 0.25, 0.15);
+    set(16, 0.22, 0.36);
+    set(18, 0.58, -0.1);
+    set(19, 0.62, -0.22);
+    set(20, 0.65, -0.35);
   } else if (pose === 'pinch') {
     set(4, -0.3, -0.45);
     set(6, -0.38, -0.35);

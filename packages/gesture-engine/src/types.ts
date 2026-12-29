@@ -23,12 +23,19 @@ export interface SceneTarget {
 }
 
 export type HoloGestureKind =
-  'idle' | 'hover' | 'grab_move' | 'flick' | 'fist_rotate' | 'two_hand_zoom' | 'brake';
+  | 'idle'
+  | 'hover'
+  | 'grab_move'
+  | 'flick'
+  | 'fist_rotate'
+  | 'pinch_rotate'
+  | 'two_hand_zoom'
+  | 'brake';
 
 export type Command =
   | { kind: 'hover'; id: ObjectId | null; point: ScreenPoint | null }
   | { kind: 'select'; id: ObjectId }
-  | { kind: 'move'; id: ObjectId; dx: number; dy: number }
+  | { kind: 'move'; id: ObjectId; dx: number; dy: number; to?: ScreenPoint }
   | { kind: 'flick'; id: ObjectId; vx: number; vy: number }
   | { kind: 'rotate'; dx: number; dy: number; id?: ObjectId }
   | { kind: 'spin'; velocity: number; velocityY?: number; id?: ObjectId }

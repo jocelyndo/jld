@@ -25,12 +25,13 @@ describe('T1-G bộ lọc oneEuro', () => {
 });
 
 describe('T1-G phân biệt 100% 4 dáng tay chuẩn hóa theo cỡ bàn tay', () => {
-  it('phân biệt rạch ròi OpenPalm, Pinch, Fist, None trên nhiều cỡ bàn tay', () => {
+  it('nhận ổn định cả nắm đấm bị che 1 khớp và tách tuyệt đối với chụm/xòe', () => {
     for (const scale of [0.08, 0.12, 0.25]) {
       expect(classifyPose(makeFrame(0, [{ pose: 'open', scale }]))).toBe('open');
       expect(classifyPose(makeFrame(0, [{ pose: 'pinch', scale }]))).toBe('pinch');
       expect(classifyPose(makeFrame(0, [{ pose: 'pinch_curled', scale }]))).toBe('pinch');
       expect(classifyPose(makeFrame(0, [{ pose: 'fist', scale }]))).toBe('fist');
+      expect(classifyPose(makeFrame(0, [{ pose: 'fist_occluded', scale }]))).toBe('fist');
     }
     expect(classifyPose(makeFrame(0, [{ pose: 'open_tilted' }]))).toBe('open');
     expect(classifyPose(makeFrame(0, [{ pose: 'none' }]))).toBe('none');

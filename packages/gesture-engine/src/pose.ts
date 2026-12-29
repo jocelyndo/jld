@@ -12,6 +12,7 @@ export interface HandMetrics {
   readonly indexTip: Vec3;
   readonly palmScale: number;
   readonly pinchRatio: number;
+  readonly meanTipToPalmRatio: number;
   readonly extendedFingerCount: number;
   readonly curledFingerCount: number;
   readonly thumbExtended: boolean;
@@ -53,20 +54,21 @@ const FINGER_CHAINS: readonly (readonly [number, number, number])[] = [
   [PINKY_MCP_IDX, PINKY_PIP_IDX, PINKY_TIP_IDX],
 ];
 
-const ALL_NON_THUMB_FINGERS = 4;
 const OPEN_ENTER_FINGERS = 4;
 const OPEN_EXIT_FINGERS = 3;
-const FIST_ENTER_CURLED = 4;
-const FIST_EXIT_CURLED = 3;
+const FIST_ENTER_CURLED = 3;
+const FIST_EXIT_CURLED = 2;
 
 const PINCH_ENTER_RATIO = 0.4;
 const PINCH_EXIT_RATIO = 0.56;
 const FINGER_EXTENDED_COS = 0.5;
-const FINGER_CURLED_COS = 0.3;
+const FINGER_CURLED_COS = 0.34;
 const FINGER_EXTENDED_WRIST_RATIO = 1.03;
-const FINGER_CURLED_WRIST_RATIO = 1.02;
+const FINGER_CURLED_WRIST_RATIO = 1.04;
 const FIST_ENTER_REACH_RATIO = 1.24;
-const FIST_EXIT_REACH_RATIO = 1.36;
+const FIST_EXIT_REACH_RATIO = 1.4;
+const FIST_ENTER_MEAN_TIP_RATIO = 0.98;
+const FIST_EXIT_MEAN_TIP_RATIO = 1.15;
 const THUMB_EXTENDED_RATIO = 0.62;
 
 export function distance3d(a: Vec3, b: Vec3): number {
@@ -113,7 +115,7 @@ function computeAverage(landmarks: readonly Vec3[], indices: readonly number[]):
   return { x: sx / count, y: sy / count, z: sz / count };
 }
 
-/** Phân loại 4 trạng thái tách bạch (open, pinch, fist, none) theo cỡ bàn tay và hysteresis. */
+/** Phân loại 4 dáng tay chuẩn hóa cỡ tay; nhận nắm đấm ổn định ngay cả khi xoay cổ tay che 1 khớp. */
 export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): HandMetrics | null {
   const { landmarks } = hand;
   if (landmarks.length < MIN_LANDMARK_COUNT) {
@@ -146,6 +148,7 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
 
   let extendedFingerCount = 0;
   let curledFingerCount = 0;
+  let sumTipToPalm = 0;
   for (const [mcpIdx, pipIdx, tipIdx] of FINGER_CHAINS) {
     const mcp = landmarks[mcpIdx];
     const pip = landmarks[pipIdx];
@@ -156,6 +159,7 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     const pipDist = distance3d(wrist, pip);
     const tipDist = distance3d(wrist, tip);
     const jointCos = computeJointCos(mcp, pip, tip);
+    sumTipToPalm += distance3d(tip, palmCenter);
 
     if (jointCos >= FINGER_EXTENDED_COS && tipDist > pipDist * FINGER_EXTENDED_WRIST_RATIO) {
       extendedFingerCount += 1;
@@ -165,6 +169,7 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     }
   }
 
+  const meanTipToPalmRatio = sumTipToPalm / FINGER_CHAINS.length / palmScale;
   const thumbExtended = distance3d(thumbTip, pinkyMcp) / palmScale >= THUMB_EXTENDED_RATIO;
   const pinchRatio = distance3d(thumbTip, indexTip) / palmScale;
   const indexReachRatio = distance3d(wrist, indexTip) / palmScale;
@@ -176,18 +181,21 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
   const pinchLimit = wasPinch ? PINCH_EXIT_RATIO : PINCH_ENTER_RATIO;
   const fistCurledLimit = wasFist ? FIST_EXIT_CURLED : FIST_ENTER_CURLED;
   const fistReachLimit = wasFist ? FIST_EXIT_REACH_RATIO : FIST_ENTER_REACH_RATIO;
+  const fistMeanTipLimit = wasFist ? FIST_EXIT_MEAN_TIP_RATIO : FIST_ENTER_MEAN_TIP_RATIO;
   const openFingerLimit = wasOpen ? OPEN_EXIT_FINGERS : OPEN_ENTER_FINGERS;
 
-  // Nắm đấm: 4 ngón gập sát vào lòng bàn tay (tách tuyệt đối với chụm cái+trỏ vươn ra).
+  // Nắm đấm: đầu ngón trỏ thu sát lòng bàn tay + trung bình 4 đầu ngón ôm gần tâm lòng bàn tay.
+  // Bất biến tốt khi xoay cổ tay làm che khuất 1 khớp ngón út/nhẫn.
   const isFist =
     curledFingerCount >= fistCurledLimit &&
     indexReachRatio < fistReachLimit &&
-    (!wasPinch || curledFingerCount === ALL_NON_THUMB_FINGERS);
+    meanTipToPalmRatio <= fistMeanTipLimit &&
+    (!wasPinch || indexReachRatio < FIST_ENTER_REACH_RATIO);
 
-  // Chụm cái+trỏ: hai đầu ngón chạm gần nhau và không phải nắm đấm kín.
+  // Chụm cái+trỏ: hai đầu ngón chạm nhau (vươn ra ngoài lòng bàn tay nên tách tuyệt đối với nắm đấm).
   const isPinch = !isFist && pinchRatio <= pinchLimit;
 
-  // Xòe 5 ngón: các ngón duỗi mở rõ ràng và không chụm.
+  // Xòe 5 ngón: ngón duỗi mở rõ ràng.
   const isOpen =
     !isFist &&
     !isPinch &&
@@ -215,6 +223,7 @@ export function measureHand(hand: DetectedHand, prevPose: PoseKind = 'none'): Ha
     indexTip,
     palmScale,
     pinchRatio,
+    meanTipToPalmRatio,
     extendedFingerCount,
     curledFingerCount,
     thumbExtended,
