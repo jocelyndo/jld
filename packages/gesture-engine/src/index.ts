@@ -6,3 +6,4 @@ export * from './machine';
 export * from './motion';
 export * from './view-snap';
 export * from './lead-predictor';
+export * from './corner-delete';

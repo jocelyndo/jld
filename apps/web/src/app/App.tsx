@@ -2,11 +2,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BRAKE_HOLD_MS,
+  CORNER_DRAG_ENTER_RADIUS,
   createGestureState,
+  IDLE_CORNER_DELETE_HINT,
   POINT_DWELL_MS,
   step,
   type ActionLock,
   type Command,
+  type CornerDeleteHint,
+  type DeleteCorner,
   type GestureMachineState,
   type HandFrame,
   type HoloGestureKind,
@@ -22,6 +26,7 @@ import {
   evaluateGpuSlowGuard,
   extractErrorParts,
   formatDelegateLabel,
+  HAND_CONNECTIONS,
   hasHudMetricsChanged,
   WORKER_INPUT_WIDTH_PX,
   type DelegatePreference,
@@ -36,18 +41,29 @@ import {
 import { bindPointerInput } from '../features/pointer-input';
 import {
   createHoloScene,
+  DELETE_ANIM_DURATION_MS,
+  type DeletedShapeSnapshot,
   type HandSampleInput,
   type HoloSceneViewport,
   type SceneSnapshot,
   type ShapeKind,
 } from '../features/viewport-3d';
-import { resolveLegendKey, type LegendColorKey } from '../features/viewport-3d/hand-layout';
+import {
+  COLOR_HAND_BRAKE_RED,
+  COLOR_HAND_DELETE_ORANGE,
+  COLOR_HAND_PINCH_PURPLE,
+  COLOR_HAND_POINT_CYAN,
+  COLOR_HAND_ZOOM_EMERALD,
+  resolveHand2DStyle,
+  resolveLegendKey,
+  type LegendColorKey,
+} from '../features/viewport-3d/hand-layout';
 
 type AppTab = 'stage' | 'spike';
 type ArVisualMode = 'off' | 'camera' | 'cutout';
 type TrackerRuntime = 'main' | 'worker';
 type BannerTone = 'idle' | 'loading' | 'active' | 'error';
-type TactileCue = 'grab' | 'release' | 'flick' | 'brake';
+type TactileCue = 'grab' | 'release' | 'flick' | 'brake' | 'delete';
 
 interface RippleRing {
   readonly x: number;
@@ -56,17 +72,25 @@ interface RippleRing {
   readonly color: string;
 }
 
+interface DeletePulse {
+  readonly corner: DeleteCorner;
+  readonly bornMs: number;
+}
+
 interface OverlayTelemetry {
   pointer: ScreenPoint | null;
   gestureKind: HoloGestureKind;
   activeColorKey: LegendColorKey;
   activeTargetId: string | null;
   hoveredId: string | null;
+  lockout: boolean;
   dwellProgress: number;
   dwellTargetId: string | null;
   dwellSinceMs: number | null;
   stillSinceMs: number | null;
   brakeLatched: boolean;
+  cornerDeleteHint: CornerDeleteHint;
+  deletePulse: DeletePulse | null;
   ripples: RippleRing[];
 }
 
@@ -83,20 +107,27 @@ const CAMERA_IDEAL_HEIGHT = 480;
 const HUD_REFRESH_MS = 400;
 const HUD_MAX_DPR = 1.5;
 const VIEW_SNAP_BADGE_MS = 1200;
+const UNDO_DELETE_TOAST_MS = 4000;
 const RIPPLE_DURATION_MS = 340;
 const HUD_SLOW_SPEED_THRESHOLD = 0.25;
+const CORNER_HUD_BOTTOM_CLEARANCE_PX = 58;
 const ZOOM_IN_STEP = 1.18;
 const ZOOM_OUT_STEP = 0.85;
 const RUNTIME_SWITCH_RELEASE_SPEED_RAD_S = 100;
 const LINE_DASH_EMPTY: number[] = [];
 const LINE_DASH_CARRY: number[] = [5, 4];
 const LINE_DASH_FOCUS: number[] = [4, 5];
+const LINE_DASH_CORNER_ARC: number[] = [9, 6];
+const PALM_RING_INDICES: readonly number[] = [0, 5, 9, 13, 17];
+const THUMB_TIP_IDX = 4;
+const INDEX_TIP_IDX = 8;
 
-// Bảng 4 màu cố định khớp tuyệt đối giữa bàn tay 3D và thanh chú thích trên màn hình
-const COLOR_POINT_CYAN = '#38BDF8';
-const COLOR_PINCH_PURPLE = '#A855F7';
-const COLOR_ZOOM_EMERALD = '#34D399';
-const COLOR_BRAKE_RED = '#FB7185';
+// Bảng màu cử chỉ khớp tuyệt đối giữa khung xương tay 2D và thanh chú thích
+const COLOR_POINT_CYAN = COLOR_HAND_POINT_CYAN;
+const COLOR_PINCH_PURPLE = COLOR_HAND_PINCH_PURPLE;
+const COLOR_ZOOM_EMERALD = COLOR_HAND_ZOOM_EMERALD;
+const COLOR_BRAKE_RED = COLOR_HAND_BRAKE_RED;
+const COLOR_DELETE_ORANGE = COLOR_HAND_DELETE_ORANGE;
 
 const SHAPE_BUTTONS: readonly {
   readonly kind: ShapeKind;
@@ -120,6 +151,7 @@ const COLOR_LEGEND: readonly {
   { key: 'pinch', dot: COLOR_PINCH_PURPLE, icon: '🟣', label: '1 tay chụm: Xoay 360°' },
   { key: 'zoom', dot: COLOR_ZOOM_EMERALD, icon: '🟢', label: '2 tay chụm: Zoom' },
   { key: 'brake', dot: COLOR_BRAKE_RED, icon: '🔴', label: '5 ngón: Phanh' },
+  { key: 'delete', dot: COLOR_DELETE_ORANGE, icon: '🟠', label: 'Gạt 2 góc dưới: Xóa' },
 ];
 
 const LOCK_OPTIONS: readonly { readonly id: ActionLock; readonly label: string }[] = [
@@ -177,15 +209,21 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     activeColorKey: 'none',
     activeTargetId: null,
     hoveredId: null,
+    lockout: false,
     dwellProgress: 0,
     dwellTargetId: null,
     dwellSinceMs: null,
     stillSinceMs: null,
     brakeLatched: false,
+    cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
+    deletePulse: null,
     ripples: [],
   });
   const snapTimerRef = useRef<number | null>(null);
   const lastSnapKeyRef = useRef<string | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+  const darkRef = useRef(dark);
+  darkRef.current = dark;
 
   const [arMode, setArMode] = useState<ArVisualMode>('off');
   const [runtime, setRuntime] = useState<TrackerRuntime>('worker');
@@ -193,6 +231,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('direct');
   const [actionLock, setActionLock] = useState<ActionLock>('auto');
   const [snapBadge, setSnapBadge] = useState<string | null>(null);
+  const [undoSnapshot, setUndoSnapshot] = useState<DeletedShapeSnapshot | null>(null);
   const [soundOn, setSoundOn] = useState(true);
   const [vertexLabelsOn, setVertexLabelsOn] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -267,6 +306,11 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         osc.frequency.exponentialRampToValueAtTime(140, now + 0.055);
         gain.gain.setValueAtTime(0.09, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      } else if (cue === 'delete') {
+        osc.frequency.setValueAtTime(480, now);
+        osc.frequency.exponentialRampToValueAtTime(130, now + 0.085);
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
       } else {
         osc.frequency.setValueAtTime(360, now);
         osc.frequency.exponentialRampToValueAtTime(250, now + 0.03);
@@ -277,7 +321,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(now);
-      osc.stop(now + 0.075);
+      osc.stop(now + 0.1);
     } catch (err: unknown) {
       void err;
     }
@@ -302,11 +346,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       activeColorKey: 'none',
       activeTargetId: null,
       hoveredId: null,
+      lockout: false,
       dwellProgress: 0,
       dwellTargetId: null,
       dwellSinceMs: null,
       stillSinceMs: null,
       brakeLatched: false,
+      cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
+      deletePulse: null,
       ripples: [],
     };
     sceneRef.current?.setHandFrame(null);
@@ -345,6 +392,16 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         );
       } else if (cmd.kind === 'flick') {
         playTactileSound('flick');
+      } else if (cmd.kind === 'delete') {
+        playTactileSound('delete');
+        overlayRef.current.deletePulse = {
+          corner: cmd.corner,
+          bornMs: performance.now(),
+        };
+        spawnRipple(
+          { x: cmd.corner === 'bottom_left' ? 0.05 : 0.95, y: 0.88 },
+          COLOR_DELETE_ORANGE,
+        );
       } else if (cmd.kind === 'brake') {
         playTactileSound('brake');
         spawnRipple(overlayRef.current.pointer, COLOR_BRAKE_RED);
@@ -431,6 +488,16 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           setSnapBadge(null);
         }, VIEW_SNAP_BADGE_MS);
       },
+      (deleted) => {
+        if (undoTimerRef.current !== null) {
+          window.clearTimeout(undoTimerRef.current);
+        }
+        setUndoSnapshot(deleted);
+        undoTimerRef.current = window.setTimeout(() => {
+          undoTimerRef.current = null;
+          setUndoSnapshot(null);
+        }, UNDO_DELETE_TOAST_MS);
+      },
     );
     sceneRef.current = holoScene;
     setSceneSnapshot(holoScene.getSnapshot());
@@ -455,6 +522,10 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       if (snapTimerRef.current !== null) {
         window.clearTimeout(snapTimerRef.current);
         snapTimerRef.current = null;
+      }
+      if (undoTimerRef.current !== null) {
+        window.clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
       }
       window.clearInterval(fpsTimer);
       unbindPointer();
@@ -735,7 +806,18 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       );
 
       const primaryPose: PoseKind = handSamples[0]?.pose ?? 'none';
-      const legendKey = resolveLegendKey(gestureKind, primaryPose, lock, pinchLockout);
+      const brakeLatched = gestureState.internal?.brakeLatched ?? false;
+      const cornerDeleteHint =
+        gestureState.cornerDeleteHint ??
+        gestureState.internal?.cornerDeleteHint ??
+        IDLE_CORNER_DELETE_HINT;
+      const legendKey = resolveLegendKey(
+        gestureKind,
+        primaryPose,
+        lock,
+        pinchLockout,
+        brakeLatched,
+      );
       const dwellProgress =
         gestureState.dwellProgress ?? gestureState.internal?.dwellProgress ?? 0;
       const dwellTargetId =
@@ -747,11 +829,13 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       ov.activeColorKey = legendKey;
       ov.activeTargetId = activeTargetId;
       ov.hoveredId = hoveredId;
+      ov.lockout = pinchLockout;
       ov.dwellProgress = dwellProgress;
       ov.dwellTargetId = dwellTargetId;
       ov.dwellSinceMs = gestureState.internal?.dwellSinceMs ?? null;
       ov.stillSinceMs = gestureState.internal?.stillSinceMs ?? null;
-      ov.brakeLatched = gestureState.internal?.brakeLatched ?? false;
+      ov.brakeLatched = brakeLatched;
+      ov.cornerDeleteHint = cornerDeleteHint;
 
       if (legendKey !== lastLegendRef.current) {
         lastLegendRef.current = legendKey;
@@ -781,13 +865,19 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         gestureKind,
         activeTargetId,
         hoveredId,
+        lockout,
         dwellProgress,
         dwellTargetId,
         dwellSinceMs,
         stillSinceMs,
         brakeLatched,
+        cornerDeleteHint,
         ripples,
       } = ov;
+
+      if (ov.deletePulse !== null && nowMs - ov.deletePulse.bornMs >= DELETE_ANIM_DURATION_MS) {
+        ov.deletePulse = null;
+      }
 
       // Nén mảng ripples tại chỗ (Zero-GC trong rAF).
       if (ripples.length > 0) {
@@ -803,7 +893,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       }
 
       const telemetry = sceneRef.current?.getHandTelemetry();
-      const handCount = telemetry?.count ?? 0;
+      const renderedHands = telemetry?.hands ?? [];
+      const handCount = renderedHands.length;
       const pinchCenters = telemetry?.pinchCenters ?? [];
       const leftPinch = pinchCenters[0];
       const rightPinch = pinchCenters[1];
@@ -811,7 +902,10 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
 
       const hasTwoHandLine =
         gestureKind === 'two_hand_zoom' && leftPinch !== undefined && rightPinch !== undefined;
-      const hasCarryLine = gestureKind === 'point_carry' && primaryAnchor !== null;
+      const hasCarryLine =
+        (gestureKind === 'point_carry' || gestureKind === 'corner_delete') &&
+        primaryAnchor !== null &&
+        activeTargetId !== null;
       const hasFocusLine =
         interactionModeRef.current === 'focus' &&
         gestureKind === 'pinch_rotate' &&
@@ -825,14 +919,26 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         (gestureKind === 'dwell' || dwellProgress > 0.02);
       const hasBrakeCandidate =
         isSlow && primaryAnchor !== null && !hasDwellRing && telemetry?.primaryPose === 'open';
+      const activeMoving = sceneRef.current?.getMetrics().activeMoving ?? false;
+      const hasValidBrakeTarget = hoveredId !== null || activeMoving;
+      const liveBrake =
+        brakeLatched || gestureKind === 'brake'
+          ? 1
+          : hasBrakeCandidate && hasValidBrakeTarget && stillSinceMs !== null
+            ? Math.min(1, Math.max(0, (nowMs - stillSinceMs) / BRAKE_HOLD_MS))
+            : 0;
+      const brakeActive = liveBrake > 0.05;
+      const showCornerArcs = cornerDeleteHint.active || ov.deletePulse !== null;
 
       const needDraw =
+        handCount > 0 ||
+        showCornerArcs ||
         ripples.length > 0 ||
         hasTwoHandLine ||
         hasCarryLine ||
         hasFocusLine ||
         hasDwellRing ||
-        hasBrakeCandidate;
+        brakeActive;
 
       if (!needDraw) {
         if (hudDirty) {
@@ -855,6 +961,195 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       ctx.clearRect(0, 0, stageW, stageH);
 
       const activeCenter = sceneRef.current?.getActiveScreenCenter() ?? null;
+
+      // 1. Hai vòng cung năng lượng Sci-Fi ở góc Dưới-Trái / Dưới-Phải (chỉ hiện khi đang nắm/gạt hình; cắt né thanh đáy 58px).
+      if (showCornerArcs) {
+        const minSide = Math.min(stageW, stageH);
+        const arcRadius = Math.max(76, CORNER_DRAG_ENTER_RADIUS * minSide);
+        const pulse = ov.deletePulse;
+        const pulseFade =
+          pulse !== null ? Math.max(0, 1 - (nowMs - pulse.bornMs) / DELETE_ANIM_DURATION_MS) : 0;
+        const leftIntensity =
+          pulse?.corner === 'bottom_left'
+            ? Math.max(cornerDeleteHint.leftIntensity, pulseFade)
+            : cornerDeleteHint.leftIntensity;
+        const rightIntensity =
+          pulse?.corner === 'bottom_right'
+            ? Math.max(cornerDeleteHint.rightIntensity, pulseFade)
+            : cornerDeleteHint.rightIntensity;
+        const leftTargeted =
+          cornerDeleteHint.targetCorner === 'bottom_left' || pulse?.corner === 'bottom_left';
+        const rightTargeted =
+          cornerDeleteHint.targetCorner === 'bottom_right' || pulse?.corner === 'bottom_right';
+        const safeBottomY = Math.max(0, stageH - CORNER_HUD_BOTTOM_CLEARANCE_PX);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, stageW, safeBottomY);
+        ctx.clip();
+
+        const drawCornerArc = (
+          cx: number,
+          cy: number,
+          startAngle: number,
+          endAngle: number,
+          intensity: number,
+          targeted: boolean,
+        ): void => {
+          if (intensity <= 0.02) {
+            return;
+          }
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.arc(cx, cy, arcRadius, startAngle, endAngle);
+          ctx.closePath();
+          ctx.fillStyle = targeted
+            ? 'rgba(255, 87, 34, 0.22)'
+            : 'rgba(249, 115, 22, ' + (0.04 + intensity * 0.09).toFixed(3) + ')';
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, arcRadius, startAngle, endAngle);
+          ctx.strokeStyle = targeted
+            ? COLOR_DELETE_ORANGE
+            : 'rgba(249, 115, 22, ' + (0.24 + intensity * 0.56).toFixed(3) + ')';
+          ctx.lineWidth = targeted ? 3.4 : 2.0;
+          ctx.setLineDash(targeted ? LINE_DASH_EMPTY : LINE_DASH_CORNER_ARC);
+          ctx.stroke();
+          ctx.setLineDash(LINE_DASH_EMPTY);
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, arcRadius * 0.72, startAngle, endAngle);
+          ctx.strokeStyle = targeted ? '#FDBA74' : 'rgba(251, 146, 60, 0.24)';
+          ctx.lineWidth = targeted ? 2.0 : 1.2;
+          ctx.stroke();
+        };
+
+        drawCornerArc(0, stageH, -Math.PI / 2, 0, leftIntensity, leftTargeted);
+        drawCornerArc(stageW, stageH, -Math.PI, -Math.PI / 2, rightIntensity, rightTargeted);
+        ctx.restore();
+
+        if (cornerDeleteHint.targetCorner !== null && activeCenter !== null) {
+          const tx = cornerDeleteHint.targetCorner === 'bottom_left' ? 28 : stageW - 28;
+          const ty = Math.max(24, safeBottomY - 18);
+          ctx.beginPath();
+          ctx.moveTo(activeCenter.x * stageW, activeCenter.y * stageH);
+          ctx.lineTo(tx, ty);
+          ctx.strokeStyle = 'rgba(255, 87, 34, 0.72)';
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash(LINE_DASH_CARRY);
+          ctx.stroke();
+          ctx.setLineDash(LINE_DASH_EMPTY);
+        }
+      }
+
+      // 2. Vẽ khung xương bàn tay 2D sắc nét trên cả AR Tách nền & AR Camera (Zero-ShadowBlur, 1 nguồn tọa độ lọc).
+      const themeMode = darkRef.current ? 'dark' : 'light';
+      const isTwoHandZoom = gestureKind === 'two_hand_zoom';
+      const cornerArmed = cornerDeleteHint.targetCorner !== null;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      for (let hIdx = 0; hIdx < handCount; hIdx += 1) {
+        const hand = renderedHands[hIdx];
+        if (!hand) {
+          continue;
+        }
+        const pts = hand.landmarks;
+        const style = resolveHand2DStyle({
+          pose: hand.pose,
+          gestureKind,
+          isPrimaryHand: hand.isPrimary,
+          isTwoHandZoom,
+          actionLock: actionLockRef.current,
+          lockout,
+          brakeActive,
+          cornerDeleteArmed: cornerArmed,
+          theme: themeMode,
+        });
+
+        // Đa giác lòng bàn tay mờ nhẹ
+        ctx.beginPath();
+        let palmStarted = false;
+        for (let k = 0; k < PALM_RING_INDICES.length; k += 1) {
+          const pt = pts[PALM_RING_INDICES[k] ?? 0];
+          if (!pt) {
+            continue;
+          }
+          const sx = pt.x * stageW;
+          const sy = pt.y * stageH;
+          if (!palmStarted) {
+            ctx.moveTo(sx, sy);
+            palmStarted = true;
+          } else {
+            ctx.lineTo(sx, sy);
+          }
+        }
+        if (palmStarted) {
+          ctx.closePath();
+          ctx.fillStyle = style.palmFillRgba;
+          ctx.fill();
+        }
+
+        // Gộp 21 đoạn xương vào 1 path duy nhất với 3 pass (glow -> viền tương phản tối -> lõi sắc nét)
+        ctx.beginPath();
+        for (let cIdx = 0; cIdx < HAND_CONNECTIONS.length; cIdx += 1) {
+          const pair = HAND_CONNECTIONS[cIdx];
+          if (!pair) {
+            continue;
+          }
+          const a = pts[pair[0]];
+          const b = pts[pair[1]];
+          if (!a || !b) {
+            continue;
+          }
+          ctx.moveTo(a.x * stageW, a.y * stageH);
+          ctx.lineTo(b.x * stageW, b.y * stageH);
+        }
+        ctx.strokeStyle = style.glowRgba;
+        ctx.lineWidth = 7.2;
+        ctx.stroke();
+
+        ctx.strokeStyle = style.casingRgba;
+        ctx.lineWidth = 4.6;
+        ctx.stroke();
+
+        ctx.strokeStyle = style.strokeHex;
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+
+        // 21 khớp tay sắc nét
+        for (let j = 0; j < pts.length; j += 1) {
+          const pt = pts[j];
+          if (!pt) {
+            continue;
+          }
+          const isTip = j === THUMB_TIP_IDX || j === INDEX_TIP_IDX;
+          const radius = isTip ? 4.2 : 2.6;
+          const px = pt.x * stageW;
+          const py = pt.y * stageH;
+          ctx.beginPath();
+          ctx.arc(px, py, radius + 1.1, 0, Math.PI * 2);
+          ctx.fillStyle = style.casingRgba;
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(px, py, radius, 0, Math.PI * 2);
+          ctx.fillStyle = isTip ? style.jointFillHex : style.strokeHex;
+          ctx.fill();
+        }
+
+        // Điểm chụm nổi rõ khi đang xoay / zoom
+        if (hand.pinchCenter && style.active && (style.state === 'pinch' || style.state === 'zoom')) {
+          const px = hand.pinchCenter.x * stageW;
+          const py = hand.pinchCenter.y * stageH;
+          ctx.beginPath();
+          ctx.arc(px, py, 10, 0, Math.PI * 2);
+          ctx.strokeStyle = style.strokeHex;
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+        }
+      }
 
       for (let i = 0; i < ripples.length; i += 1) {
         const r = ripples[i];
@@ -895,7 +1190,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.beginPath();
         ctx.moveTo(primaryAnchor.x * stageW, primaryAnchor.y * stageH);
         ctx.lineTo(activeCenter.x * stageW, activeCenter.y * stageH);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+        ctx.strokeStyle = cornerArmed ? 'rgba(255, 87, 34, 0.72)' : 'rgba(56, 189, 248, 0.65)';
         ctx.lineWidth = 1.6;
         ctx.setLineDash(LINE_DASH_CARRY);
         ctx.stroke();
@@ -945,31 +1240,19 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             ctx.lineWidth = 3;
             ctx.stroke();
           }
-        } else if (hasBrakeCandidate) {
-          const activeMoving = sceneRef.current?.getMetrics().activeMoving ?? false;
-          const hasValidBrakeTarget = hoveredId !== null || activeMoving;
-          if (hasValidBrakeTarget) {
-            const liveBrake =
-              brakeLatched || gestureKind === 'brake'
-                ? 1
-                : stillSinceMs !== null
-                  ? Math.min(1, Math.max(0, (nowMs - stillSinceMs) / BRAKE_HOLD_MS))
-                  : 0;
-            if (liveBrake > 0.05) {
-              ctx.lineCap = 'round';
-              ctx.beginPath();
-              ctx.arc(ax, ay, 18, 0, Math.PI * 2);
-              ctx.strokeStyle = 'rgba(251, 113, 133, 0.22)';
-              ctx.lineWidth = 3;
-              ctx.stroke();
+        } else if (brakeActive) {
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.arc(ax, ay, 18, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(251, 113, 133, 0.22)';
+          ctx.lineWidth = 3;
+          ctx.stroke();
 
-              ctx.beginPath();
-              ctx.arc(ax, ay, 18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * liveBrake);
-              ctx.strokeStyle = COLOR_BRAKE_RED;
-              ctx.lineWidth = 3;
-              ctx.stroke();
-            }
-          }
+          ctx.beginPath();
+          ctx.arc(ax, ay, 18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * liveBrake);
+          ctx.strokeStyle = COLOR_BRAKE_RED;
+          ctx.lineWidth = 3;
+          ctx.stroke();
         }
       }
     };
@@ -1388,8 +1671,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         icon: '●',
         text:
           nextMode === 'cutout'
-            ? '✨ AR Tách nền · Ẩn nền camera, hiển thị bàn tay Hologram XR & hình 3D'
-            : '📷 AR Camera · Ẩn tay 3D, chỉ hiện vòng tâm XR mảnh gọn tại điểm tương tác',
+            ? '✨ AR Tách nền · Khung tay 2D vàng mặc định & đổi màu theo cử chỉ · Gạt 2 góc dưới để xóa'
+            : '📷 AR Camera · Khung tay 2D sắc nét bám tay thật trên nền camera · Gạt 2 góc dưới để xóa',
       });
     }
     setArMode(nextMode);
@@ -1530,7 +1813,32 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           </div>
         ) : null}
 
-        {/* Thanh 4 màu cử chỉ trực tiếp: sáng đèn đúng màu bàn tay đang phát hiện */}
+        {/* Thanh Undo nhỏ trong 4 giây khi vừa gạt xóa hình (né thanh đáy & không chắn chuột) */}
+        {undoSnapshot !== null ? (
+          <div className="undo-delete-wrap" role="status" aria-live="polite">
+            <div className="undo-delete-toast">
+              <span className="undo-delete-text">Đã xóa {undoSnapshot.label}</span>
+              <button
+                type="button"
+                className="btn-glass undo-delete-btn"
+                onClick={() => {
+                  if (undoTimerRef.current !== null) {
+                    window.clearTimeout(undoTimerRef.current);
+                    undoTimerRef.current = null;
+                  }
+                  sceneRef.current?.restoreShape(undoSnapshot);
+                  setUndoSnapshot(null);
+                  playTactileSound('grab');
+                }}
+              >
+                <span aria-hidden="true">↶ </span>
+                Hoàn tác
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Thanh màu cử chỉ trực tiếp: sáng đèn đúng màu cử chỉ đang hoạt động */}
         <div
           className="color-legend-bar"
           role="status"

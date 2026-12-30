@@ -106,6 +106,110 @@
         { "t": 560, "hands": [] }
       ],
       "expectedCommandRle": ["rotate*3", "release*1"]
+    },
+    {
+      "id": "flick_to_bottom_left_corner_delete",
+      "description": "Giu 1 ngon chon cube-1 tai giua man hinh roi gat nhanh huong goc Duoi-Trai (khong cham mep) -> phat dung 1 lenh delete",
+      "aspectRatio": 1.7778,
+      "interactionMode": "direct",
+      "activeObjectId": "cube-1",
+      "targets": [
+        { "id": "cube-1", "x": 0.5, "y": 0.48, "radius": 0.18 }
+      ],
+      "frames": [
+        { "t": 0, "hands": [{ "h": "Right", "pose": "point", "cx": 0.554, "cy": 0.606 }] },
+        { "t": 600, "hands": [{ "h": "Right", "pose": "point", "cx": 0.554, "cy": 0.606 }] },
+        { "t": 633, "hands": [{ "h": "Right", "pose": "point", "cx": 0.509, "cy": 0.652 }] },
+        { "t": 666, "hands": [{ "h": "Right", "pose": "point", "cx": 0.464, "cy": 0.698 }] },
+        { "t": 700, "hands": [{ "h": "Right", "pose": "point", "cx": 0.419, "cy": 0.744 }] },
+        { "t": 733, "hands": [{ "h": "Right", "pose": "point", "cx": 0.374, "cy": 0.79 }] },
+        { "t": 766, "hands": [{ "h": "Right", "pose": "open", "cx": 0.374, "cy": 0.79 }] },
+        { "t": 820, "hands": [{ "h": "Right", "pose": "open", "cx": 0.374, "cy": 0.79 }] }
+      ],
+      "expectedCommandRle": [
+        "hover*1",
+        "hover*1",
+        "select*1",
+        "grab*1",
+        "move*4",
+        "delete*1",
+        "release*1",
+        "hover*1"
+      ]
+    },
+    {
+      "id": "flick_to_bottom_right_corner_delete",
+      "description": "Giu 1 ngon chon cube-1 tai giua man hinh roi gat nhanh huong goc Duoi-Phai (khong cham mep) -> phat dung 1 lenh delete",
+      "aspectRatio": 1.7778,
+      "interactionMode": "direct",
+      "activeObjectId": "cube-1",
+      "targets": [
+        { "id": "cube-1", "x": 0.5, "y": 0.48, "radius": 0.18 }
+      ],
+      "frames": [
+        { "t": 0, "hands": [{ "h": "Right", "pose": "point", "cx": 0.554, "cy": 0.606 }] },
+        { "t": 600, "hands": [{ "h": "Right", "pose": "point", "cx": 0.554, "cy": 0.606 }] },
+        { "t": 633, "hands": [{ "h": "Right", "pose": "point", "cx": 0.599, "cy": 0.652 }] },
+        { "t": 666, "hands": [{ "h": "Right", "pose": "point", "cx": 0.644, "cy": 0.698 }] },
+        { "t": 700, "hands": [{ "h": "Right", "pose": "point", "cx": 0.689, "cy": 0.744 }] },
+        { "t": 733, "hands": [{ "h": "Right", "pose": "point", "cx": 0.734, "cy": 0.79 }] },
+        { "t": 766, "hands": [{ "h": "Right", "pose": "open", "cx": 0.734, "cy": 0.79 }] },
+        { "t": 820, "hands": [{ "h": "Right", "pose": "open", "cx": 0.734, "cy": 0.79 }] }
+      ],
+      "expectedCommandRle": [
+        "hover*1",
+        "hover*1",
+        "select*1",
+        "grab*1",
+        "move*4",
+        "delete*1",
+        "release*1",
+        "hover*1"
+      ]
+    },
+    {
+      "id": "corner_delete_cooldown_blocks_double_delete",
+      "description": "Hai cu gat xoa lien tiep trong cua so cooldown 1200ms chi phat dung 1 lenh delete (chan xoa kep)",
+      "aspectRatio": 1.7778,
+      "interactionMode": "direct",
+      "activeObjectId": "pyramid-1",
+      "targets": [
+        { "id": "pyramid-1", "x": 0.45, "y": 0.48, "radius": 0.16 },
+        { "id": "cube-2", "x": 0.62, "y": 0.48, "radius": 0.16 }
+      ],
+      "frames": [
+        { "t": 0, "hands": [{ "h": "Right", "pose": "point", "cx": 0.504, "cy": 0.606 }] },
+        { "t": 600, "hands": [{ "h": "Right", "pose": "point", "cx": 0.504, "cy": 0.606 }] },
+        { "t": 633, "hands": [{ "h": "Right", "pose": "point", "cx": 0.459, "cy": 0.652 }] },
+        { "t": 666, "hands": [{ "h": "Right", "pose": "point", "cx": 0.414, "cy": 0.698 }] },
+        { "t": 700, "hands": [{ "h": "Right", "pose": "point", "cx": 0.369, "cy": 0.744 }] },
+        { "t": 733, "hands": [{ "h": "Right", "pose": "point", "cx": 0.324, "cy": 0.79 }] },
+        { "t": 766, "hands": [{ "h": "Right", "pose": "open", "cx": 0.324, "cy": 0.79 }] },
+        { "t": 820, "hands": [{ "h": "Right", "pose": "open", "cx": 0.324, "cy": 0.79 }] },
+        { "t": 850, "hands": [{ "h": "Right", "pose": "point", "cx": 0.674, "cy": 0.606 }] },
+        { "t": 880, "hands": [{ "h": "Right", "pose": "point", "cx": 0.674, "cy": 0.606 }] },
+        { "t": 1480, "hands": [{ "h": "Right", "pose": "point", "cx": 0.674, "cy": 0.606 }] },
+        { "t": 1513, "hands": [{ "h": "Right", "pose": "point", "cx": 0.719, "cy": 0.652 }] },
+        { "t": 1546, "hands": [{ "h": "Right", "pose": "point", "cx": 0.764, "cy": 0.698 }] },
+        { "t": 1580, "hands": [{ "h": "Right", "pose": "point", "cx": 0.809, "cy": 0.744 }] },
+        { "t": 1613, "hands": [{ "h": "Right", "pose": "point", "cx": 0.854, "cy": 0.79 }] },
+        { "t": 1646, "hands": [{ "h": "Right", "pose": "open", "cx": 0.854, "cy": 0.79 }] },
+        { "t": 1700, "hands": [{ "h": "Right", "pose": "open", "cx": 0.854, "cy": 0.79 }] }
+      ],
+      "expectedCommandRle": [
+        "hover*2",
+        "select*1",
+        "grab*1",
+        "move*4",
+        "delete*1",
+        "release*1",
+        "hover*4",
+        "select*1",
+        "grab*1",
+        "move*4",
+        "release*1",
+        "hover*1"
+      ]
     }
   ]
 }

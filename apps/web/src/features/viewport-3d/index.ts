@@ -19,11 +19,23 @@ import {
   createHand3DRenderer,
   type HandFrameBufferInput,
   type HandSampleInput,
+  type RenderedHand2D,
   type RenderedHandTelemetry,
 } from './hand-renderer';
 import { createSphereWireframeGeometry } from './wire-geometry';
 
-export type { HandFrameBufferInput, HandSampleInput, RenderedHandTelemetry };
+export type { HandFrameBufferInput, HandSampleInput, RenderedHand2D, RenderedHandTelemetry };
+
+export const DELETE_ANIM_DURATION_MS = 240;
+
+export interface DeletedShapeSnapshot {
+  readonly id: ObjectId;
+  readonly kind: ShapeKind;
+  readonly label: string;
+  readonly position: readonly [number, number, number];
+  readonly quaternion: readonly [number, number, number, number];
+  readonly scale: number;
+}
 
 export type ViewportTheme = 'dark' | 'light';
 export type ShapeKind = 'pyramid' | 'cube' | 'prism' | 'sphere' | 'octahedron';
@@ -55,6 +67,7 @@ export interface ViewSnapEvent {
 
 export interface HoloSceneViewport {
   readonly addShape: (kind: ShapeKind) => ShapeSummary;
+  readonly restoreShape: (snapshot: DeletedShapeSnapshot) => ShapeSummary;
   readonly removeSelected: () => void;
   readonly resetScene: () => void;
   readonly selectShape: (id: ObjectId) => void;
@@ -122,6 +135,7 @@ const MAX_SCALE = 2.5;
 const MAGNETIC_BASE_RADIUS = 0.15;
 const MAX_DT_SEC = 0.05;
 const FPS_WINDOW_MS = 400;
+const DELETE_VORTEX_SPIN_RAD_S = 14;
 
 const SPAWN_SLOTS: readonly (readonly [number, number])[] = [
   [0, 0],
@@ -212,7 +226,10 @@ interface ShapeEntity {
   readonly materials: THREE.Material[];
   readonly position: THREE.Vector3;
   readonly targetPosition: THREE.Vector3;
+  readonly grabOriginPosition: THREE.Vector3;
   readonly grabOffset: THREE.Vector3;
+  readonly deleteStartPos: THREE.Vector3;
+  readonly deleteGoalPos: THREE.Vector3;
   readonly velocity: THREE.Vector3;
   readonly quaternion: THREE.Quaternion;
   readonly targetQuaternion: THREE.Quaternion;
@@ -226,6 +243,10 @@ interface ShapeEntity {
   snapping: boolean;
   snappedPresetId: string | null;
   hasGrabAnchor: boolean;
+  hasGrabOrigin: boolean;
+  deleteStartMs: number;
+  deleteStartScale: number;
+  deleteSpinDir: number;
   grabPulse: number;
   proximity: number;
   scale: number;
@@ -403,6 +424,7 @@ export function createHoloScene(
   initialTheme: ViewportTheme,
   onSceneChange?: (snapshot: SceneSnapshot) => void,
   onViewSnap?: (event: ViewSnapEvent | null) => void,
+  onShapeDeleted?: (snapshot: DeletedShapeSnapshot) => void,
 ): HoloSceneViewport {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 1, CAMERA_NEAR, CAMERA_FAR);
@@ -461,6 +483,7 @@ export function createHoloScene(
   let visibleHalfW = 1;
   let visibleHalfH = 1;
   const entities: ShapeEntity[] = [];
+  const deletingEntities: ShapeEntity[] = [];
 
   const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
   const raycaster = new THREE.Raycaster();
@@ -578,12 +601,27 @@ export function createHoloScene(
     }
   };
 
-  const addShape = (kind: ShapeKind): ShapeSummary => {
-    const id = kind + '-' + String(nextSeq);
+  const spawnShapeEntity = (
+    kind: ShapeKind,
+    custom?: {
+      readonly id: ObjectId;
+      readonly label: string;
+      readonly position: readonly [number, number, number];
+      readonly quaternion: readonly [number, number, number, number];
+      readonly scale: number;
+    },
+  ): ShapeSummary => {
+    const id = custom ? custom.id : kind + '-' + String(nextSeq);
     const sameCount = entities.filter((e) => e.kind === kind).length;
     const baseLabel = SHAPE_LABELS[kind];
-    const label = sameCount === 0 ? baseLabel : baseLabel + ' #' + String(sameCount + 1);
-    nextSeq += 1;
+    const label = custom
+      ? custom.label
+      : sameCount === 0
+        ? baseLabel
+        : baseLabel + ' #' + String(sameCount + 1);
+    if (!custom) {
+      nextSeq += 1;
+    }
 
     const pal = THEME_PALETTE[theme];
     const root = new THREE.Group();
@@ -615,11 +653,19 @@ export function createHoloScene(
       edgeGeom = new THREE.EdgesGeometry(meshGeom, 12);
     }
     geometries.push(edgeGeom);
-    const edgeMaterial = new THREE.LineBasicMaterial({ color: pal.edgeActive });
+    const edgeMaterial = new THREE.LineBasicMaterial({
+      color: pal.edgeActive,
+      transparent: true,
+      opacity: 1,
+    });
     materials.push(edgeMaterial);
     body.add(new THREE.LineSegments(edgeGeom, edgeMaterial));
 
-    const vertexDotMaterial = new THREE.MeshBasicMaterial({ color: pal.vertexDot });
+    const vertexDotMaterial = new THREE.MeshBasicMaterial({
+      color: pal.vertexDot,
+      transparent: true,
+      opacity: 1,
+    });
     materials.push(vertexDotMaterial);
 
     const vertexLabels: VertexLabelEntry[] = [];
@@ -650,7 +696,11 @@ export function createHoloScene(
     if (kind === 'pyramid') {
       const raGeom = buildPyramidRightAngleGeometry();
       geometries.push(raGeom);
-      rightAngleMaterial = new THREE.LineBasicMaterial({ color: pal.rightAngle });
+      rightAngleMaterial = new THREE.LineBasicMaterial({
+        color: pal.rightAngle,
+        transparent: true,
+        opacity: 1,
+      });
       materials.push(rightAngleMaterial);
       body.add(new THREE.LineSegments(raGeom, rightAngleMaterial));
     }
@@ -684,6 +734,7 @@ export function createHoloScene(
       map: badgeTexture,
       depthTest: false,
       transparent: true,
+      opacity: 1,
     });
     materials.push(badgeMaterial);
     const badgeSprite = new THREE.Sprite(badgeMaterial);
@@ -692,9 +743,24 @@ export function createHoloScene(
     root.add(badgeSprite);
 
     const [sx, sy] = pickSpawnSlot();
-    const startPos = new THREE.Vector3(sx, sy, 0);
+    const startPos = custom
+      ? new THREE.Vector3(custom.position[0], custom.position[1], custom.position[2])
+      : new THREE.Vector3(sx, sy, 0);
+    const startQuat = custom
+      ? new THREE.Quaternion(
+          custom.quaternion[0],
+          custom.quaternion[1],
+          custom.quaternion[2],
+          custom.quaternion[3],
+        ).normalize()
+      : defaultQuat.clone();
+    const startScale = custom
+      ? Math.min(MAX_SCALE, Math.max(MIN_SCALE, custom.scale))
+      : 1;
+
     root.position.copy(startPos);
-    body.quaternion.copy(defaultQuat);
+    root.scale.setScalar(startScale);
+    body.quaternion.copy(startQuat);
     scene.add(root);
 
     const entity: ShapeEntity = {
@@ -719,11 +785,14 @@ export function createHoloScene(
       materials,
       position: startPos.clone(),
       targetPosition: startPos.clone(),
+      grabOriginPosition: startPos.clone(),
       grabOffset: new THREE.Vector3(),
+      deleteStartPos: startPos.clone(),
+      deleteGoalPos: startPos.clone(),
       velocity: new THREE.Vector3(),
-      quaternion: defaultQuat.clone(),
-      targetQuaternion: defaultQuat.clone(),
-      snapTargetQuat: defaultQuat.clone(),
+      quaternion: startQuat.clone(),
+      targetQuaternion: startQuat.clone(),
+      snapTargetQuat: startQuat.clone(),
       angularVelocity: new THREE.Vector2(),
       pointerRotateUntilMs: 0,
       lastRotateSpeedRadS: 0,
@@ -733,10 +802,14 @@ export function createHoloScene(
       snapping: false,
       snappedPresetId: null,
       hasGrabAnchor: false,
+      hasGrabOrigin: false,
+      deleteStartMs: 0,
+      deleteStartScale: startScale,
+      deleteSpinDir: 1,
       grabPulse: 0,
       proximity: 0,
-      scale: 1,
-      targetScale: 1,
+      scale: startScale,
+      targetScale: startScale,
       hovered: false,
       selected: false,
       grabbed: false,
@@ -744,6 +817,23 @@ export function createHoloScene(
     entities.push(entity);
     setActive(id);
     return { id, kind, label };
+  };
+
+  const addShape = (kind: ShapeKind): ShapeSummary => spawnShapeEntity(kind);
+
+  const restoreShape = (snapshot: DeletedShapeSnapshot): ShapeSummary => {
+    const existing = entities.find((e) => e.id === snapshot.id);
+    if (existing) {
+      setActive(existing.id);
+      return { id: existing.id, kind: existing.kind, label: existing.label };
+    }
+    return spawnShapeEntity(snapshot.kind, {
+      id: snapshot.id,
+      label: snapshot.label,
+      position: snapshot.position,
+      quaternion: snapshot.quaternion,
+      scale: snapshot.scale,
+    });
   };
 
   const disposeEntity = (entity: ShapeEntity): void => {
@@ -1092,7 +1182,48 @@ export function createHoloScene(
       }
     }
 
-    // Pha 4: Vẽ HUD 2D sau khi cả tay 3D lẫn vị trí hình 3D đã cập nhật trong cùng frame.
+    // Pha 3b: Cập nhật hiệu ứng hút xoáy xóa góc (240 ms, Zero-GC) và giải phóng GPU khi kết thúc.
+    if (deletingEntities.length > 0) {
+      let writeIdx = 0;
+      for (let i = 0; i < deletingEntities.length; i += 1) {
+        const entity = deletingEntities[i];
+        if (!entity) {
+          continue;
+        }
+        const rawU = (nowMs - entity.deleteStartMs) / DELETE_ANIM_DURATION_MS;
+        if (reduceMotion || rawU >= 1) {
+          disposeEntity(entity);
+          continue;
+        }
+        const u = Math.max(0, rawU);
+        const ease = u * u * (3 - 2 * u);
+        const fade = Math.max(0, 1 - ease);
+
+        entity.position.lerpVectors(entity.deleteStartPos, entity.deleteGoalPos, ease);
+        entity.root.position.copy(entity.position);
+
+        trackAxis.set(0, 0, 1);
+        deltaQuat.setFromAxisAngle(trackAxis, entity.deleteSpinDir * DELETE_VORTEX_SPIN_RAD_S * dt);
+        entity.quaternion.premultiply(deltaQuat).normalize();
+        entity.body.quaternion.copy(entity.quaternion);
+
+        entity.root.scale.setScalar(Math.max(0.001, entity.deleteStartScale * fade));
+        entity.faceMaterial.opacity = 0.18 * fade;
+        entity.edgeMaterial.opacity = fade;
+        entity.vertexDotMaterial.opacity = fade;
+        if (entity.rightAngleMaterial) {
+          entity.rightAngleMaterial.opacity = fade;
+        }
+        entity.badgeMaterial.opacity = fade;
+        entity.shadowMaterial.opacity = 0.45 * fade;
+
+        deletingEntities[writeIdx] = entity;
+        writeIdx += 1;
+      }
+      deletingEntities.length = writeIdx;
+    }
+
+    // Pha 4: Vẽ HUD 2D sau khi cả tay 2D lẫn vị trí hình 3D đã cập nhật trong cùng frame.
     afterHandHook?.(nowMs);
 
     renderer.render(scene, camera);
@@ -1107,6 +1238,7 @@ export function createHoloScene(
 
   return {
     addShape,
+    restoreShape,
     removeSelected,
     resetScene,
 
@@ -1232,6 +1364,14 @@ export function createHoloScene(
             entity.grabPulse = 1;
             entity.velocity.set(0, 0, 0);
             entity.angularVelocity.set(0, 0);
+            const limitX = Math.max(0.8, visibleHalfW - BOUNDARY_MARGIN);
+            const limitY = Math.max(0.7, visibleHalfH - BOUNDARY_MARGIN);
+            entity.grabOriginPosition.set(
+              Math.min(limitX, Math.max(-limitX, entity.position.x)),
+              Math.min(limitY, Math.max(-limitY, entity.position.y)),
+              entity.position.z,
+            );
+            entity.hasGrabOrigin = true;
             const firstPt = cmd.points[0];
             if (firstPt) {
               const worldPt = screenToWorldAtZ0(firstPt, tempWorldVec);
@@ -1375,6 +1515,70 @@ export function createHoloScene(
           }
           return;
         }
+        case 'delete': {
+          const idx = entities.findIndex((e) => e.id === cmd.id);
+          if (idx === -1) {
+            return;
+          }
+          const removed = entities.splice(idx, 1)[0];
+          if (!removed) {
+            return;
+          }
+          const restorePos = removed.hasGrabOrigin ? removed.grabOriginPosition : removed.position;
+          const snapshot: DeletedShapeSnapshot = {
+            id: removed.id,
+            kind: removed.kind,
+            label: removed.label,
+            position: [restorePos.x, restorePos.y, restorePos.z],
+            quaternion: [
+              removed.targetQuaternion.x,
+              removed.targetQuaternion.y,
+              removed.targetQuaternion.z,
+              removed.targetQuaternion.w,
+            ],
+            scale: removed.targetScale,
+          };
+
+          if (gestureRotatingId === removed.id) {
+            gestureRotatingId = null;
+          }
+          if (hoveredId === removed.id) {
+            hoveredId = null;
+          }
+          if (activeId === removed.id) {
+            const fallback = entities[Math.max(0, idx - 1)] ?? entities[0] ?? null;
+            activeId = fallback ? fallback.id : null;
+            for (const e of entities) {
+              e.selected = e.id === activeId;
+            }
+          }
+
+          removed.grabbed = false;
+          removed.hasGrabAnchor = false;
+          removed.contactOrb.visible = false;
+          for (const v of removed.vertexLabels) {
+            v.el.style.display = 'none';
+            v.visible = false;
+          }
+
+          if (reducedMotionQuery.matches) {
+            disposeEntity(removed);
+          } else {
+            removed.deleteStartPos.copy(removed.position);
+            screenToWorldAtZ0(
+              { x: cmd.corner === 'bottom_left' ? 0.06 : 0.94, y: 0.88 },
+              removed.deleteGoalPos,
+            );
+            removed.deleteStartMs = lastFrameMs;
+            removed.deleteStartScale = Math.max(0.1, removed.scale);
+            removed.deleteSpinDir = cmd.corner === 'bottom_left' ? 1 : -1;
+            deletingEntities.push(removed);
+          }
+
+          emitSnapshot();
+          onShapeDeleted?.(snapshot);
+          return;
+        }
         case 'brake': {
           for (const e of entities) {
             if (!cmd.id || e.id === cmd.id) {
@@ -1433,6 +1637,10 @@ export function createHoloScene(
         disposeEntity(entity);
       }
       entities.length = 0;
+      for (const entity of deletingEntities) {
+        disposeEntity(entity);
+      }
+      deletingEntities.length = 0;
       scene.remove(floorGrid);
       floorGrid.geometry.dispose();
       if (Array.isArray(floorGrid.material)) {

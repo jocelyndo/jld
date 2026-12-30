@@ -1,13 +1,36 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
-import type { ActionLock, HoloGestureKind, PoseKind } from '@jld/gesture-engine';
+import {
+  LEAD_TIME_GAIN,
+  type ActionLock,
+  type HoloGestureKind,
+  type PoseKind,
+} from '@jld/gesture-engine';
 
 export type TipAccentKind = 'none' | 'point' | 'pinch' | 'zoom' | 'brake';
-export type LegendColorKey = 'point' | 'pinch' | 'zoom' | 'brake' | 'none';
+export type LegendColorKey = 'point' | 'pinch' | 'zoom' | 'brake' | 'delete' | 'none';
+export type Hand2DStateKey = 'idle' | 'point' | 'pinch' | 'zoom' | 'brake' | 'delete';
+export type HandOverlayTheme = 'dark' | 'light';
 
-export interface TipAccentVisual {
-  readonly kind: TipAccentKind;
-  readonly colorHex: number | null;
+export interface Hand2DColorInput {
+  readonly pose: PoseKind;
+  readonly gestureKind: HoloGestureKind;
+  readonly isPrimaryHand: boolean;
+  readonly isTwoHandZoom: boolean;
+  readonly actionLock: ActionLock;
+  readonly lockout?: boolean;
+  readonly brakeActive?: boolean;
+  readonly cornerDeleteArmed?: boolean;
+  readonly theme?: HandOverlayTheme;
+}
+
+export interface Hand2DVisualStyle {
+  readonly state: Hand2DStateKey;
   readonly active: boolean;
+  readonly strokeHex: string;
+  readonly casingRgba: string;
+  readonly glowRgba: string;
+  readonly palmFillRgba: string;
+  readonly jointFillHex: string;
 }
 
 export interface SlotPalmSnapshot {
@@ -24,220 +47,188 @@ export interface HandPalmInput {
 
 export const SLOT_MATCH_MAX_DIST = 0.25;
 
-export interface ArCursorVisual {
-  readonly showHandMesh: boolean;
-  readonly showArCursor: boolean;
-  readonly isEngaged: boolean;
-  readonly ringScale: number;
-  readonly coreScale: number;
-  readonly colorHex: number;
-}
+// Bảng màu trạng thái tay 2D tường minh:
+// - Mặc định (Idle / hover chưa kích hoạt cử chỉ): Vàng sáng #FACC15
+// - Khi sử dụng cử chỉ: tự chuyển đúng màu của từng cử chỉ
+export const COLOR_HAND_IDLE_YELLOW = '#FACC15';
+export const COLOR_HAND_POINT_CYAN = '#38BDF8';
+export const COLOR_HAND_PINCH_PURPLE = '#A855F7';
+export const COLOR_HAND_ZOOM_EMERALD = '#34D399';
+export const COLOR_HAND_BRAKE_RED = '#FB7185';
+export const COLOR_HAND_DELETE_ORANGE = '#FF5722';
 
-export const HAND_VISUAL_SCALE = 0.46;
-export const MIN_VISUAL_PALM_SPAN = 0.22;
-export const MAX_VISUAL_PALM_SPAN = 0.52;
-export const DEFAULT_VISUAL_PALM_SPAN = 0.34;
-export const PALM_HALF_THICKNESS_RATIO = 0.044;
-export const BONE_TOP_RADIUS_RATIO = 0.86;
+// Ngưỡng tự giảm/tắt ngoại suy Kinematic Lead khi khoảng cách 2 frame nhận tay thực > 60 ms.
+export const LEAD_GAP_ATTENUATE_START_MS = 60;
+export const LEAD_GAP_HARD_OFF_MS = 90;
 
-export const AR_CURSOR_IDLE_SCALE = 1.0;
-export const AR_CURSOR_ACTIVE_SCALE = 0.64;
-export const AR_CURSOR_CORE_IDLE_SCALE = 0.42;
-export const AR_CURSOR_CORE_ACTIVE_SCALE = 1.0;
+const CASING_DARK = 'rgba(10, 15, 28, 0.84)';
+const CASING_LIGHT = 'rgba(15, 23, 42, 0.88)';
 
-// Bán kính khớp thon mảnh theo giải phẫu, cặp khớp liền kề ngón có tỷ lệ rB/rA ∈ [0.85, 0.87]
-// khớp với BONE_TOP_RADIUS_RATIO = 0.86 để liền khối mượt mà không lộ vết chồng khớp.
-export const JOINT_RADIUS_FACTOR: readonly number[] = [
-  0.068, // 0: cổ tay
-  0.06, 0.052, 0.045, 0.039, // 1..4: ngón cái
-  0.056, 0.048, 0.041, 0.035, // 5..8: ngón trỏ
-  0.058, 0.05, 0.043, 0.037, // 9..12: ngón giữa
-  0.053, 0.046, 0.04, 0.034, // 13..16: ngón áp út
-  0.048, 0.041, 0.035, 0.03, // 17..20: ngón út
-];
-
-// 15 đoạn xương ngón tay (bỏ các thanh rỗng chữ V trong lòng bàn tay).
-export const FINGER_BONE_CONNECTIONS: readonly (readonly [number, number])[] = [
-  [1, 2],
-  [2, 3],
-  [3, 4],
-  [5, 6],
-  [6, 7],
-  [7, 8],
-  [9, 10],
-  [10, 11],
-  [11, 12],
-  [13, 14],
-  [14, 15],
-  [15, 16],
-  [17, 18],
-  [18, 19],
-  [19, 20],
-];
-
-// Chu vi lòng bàn tay liền mạch nối cổ tay (0), gốc ngón cái (1, 2) và 4 gốc MCP (5, 9, 13, 17).
-export const PALM_PERIMETER_INDICES: readonly number[] = [0, 1, 2, 5, 9, 13, 17];
-export const PALM_PERIMETER_COUNT = 7;
-export const PALM_VERTS_PER_HAND = PALM_PERIMETER_COUNT * 2 + 2; // 16 đỉnh: 7 trước + 7 sau + 2 tâm
-export const PALM_INDICES_PER_HAND = PALM_PERIMETER_COUNT * 12; // 28 tam giác * 3 = 84 chỉ số
-
-// Bảng màu Hologram XR tinh tế: thân trắng băng / cyan nhạt đồng nhất, chỉ nhấn màu nhẹ ở đầu ngón.
-export const COLOR_HOLO_BODY_DARK = 0xdcf4ff;
-export const COLOR_HOLO_BODY_LIGHT = 0xc5e1f7;
-export const COLOR_HOLO_PALM_DARK = 0xcbeafa;
-export const COLOR_HOLO_PALM_LIGHT = 0xb5d6f2;
-export const COLOR_ACCENT_POINT = 0x38bdf8;
-export const COLOR_ACCENT_PINCH = 0xc084fc;
-export const COLOR_ACCENT_ZOOM = 0x34d399;
-export const COLOR_ACCENT_BRAKE = 0xfb7185;
-export const COLOR_CURSOR_IDLE = 0xe0f2fe;
-
-export function buildPalmIndices(maxHands: number): Uint16Array {
-  const safeHands = Math.max(0, Math.floor(maxHands));
-  const indices = new Uint16Array(safeHands * PALM_INDICES_PER_HAND);
-  let cursor = 0;
-
-  for (let h = 0; h < safeHands; h += 1) {
-    const base = h * PALM_VERTS_PER_HAND;
-    const frontCenter = base + PALM_PERIMETER_COUNT * 2;
-    const backCenter = frontCenter + 1;
-
-    for (let i = 0; i < PALM_PERIMETER_COUNT; i += 1) {
-      const next = (i + 1) % PALM_PERIMETER_COUNT;
-      const fi = base + i;
-      const fn = base + next;
-      const bi = base + PALM_PERIMETER_COUNT + i;
-      const bn = base + PALM_PERIMETER_COUNT + next;
-
-      // Mặt trước (+normal): CCW nhìn từ phía +palmNormal
-      indices[cursor] = frontCenter;
-      indices[cursor + 1] = fi;
-      indices[cursor + 2] = fn;
-      cursor += 3;
-
-      // Mặt sau (-normal): CCW nhìn từ phía -palmNormal
-      indices[cursor] = backCenter;
-      indices[cursor + 1] = bn;
-      indices[cursor + 2] = bi;
-      cursor += 3;
-
-      // Viền cạnh nối mặt trước và mặt sau (pháp tuyến hướng tâm ra ngoài)
-      indices[cursor] = fi;
-      indices[cursor + 1] = bi;
-      indices[cursor + 2] = bn;
-      cursor += 3;
-
-      indices[cursor] = fi;
-      indices[cursor + 1] = bn;
-      indices[cursor + 2] = fn;
-      cursor += 3;
+const STATE_COLOR_SPEC: Readonly<
+  Record<
+    Hand2DStateKey,
+    {
+      readonly strokeHex: string;
+      readonly glowRgba: string;
+      readonly palmFillRgba: string;
+      readonly jointFillHex: string;
     }
-  }
+  >
+> = {
+  idle: {
+    strokeHex: COLOR_HAND_IDLE_YELLOW,
+    glowRgba: 'rgba(250, 204, 21, 0.28)',
+    palmFillRgba: 'rgba(250, 204, 21, 0.12)',
+    jointFillHex: '#FEF08A',
+  },
+  point: {
+    strokeHex: COLOR_HAND_POINT_CYAN,
+    glowRgba: 'rgba(56, 189, 248, 0.28)',
+    palmFillRgba: 'rgba(56, 189, 248, 0.13)',
+    jointFillHex: '#FFFFFF',
+  },
+  pinch: {
+    strokeHex: COLOR_HAND_PINCH_PURPLE,
+    glowRgba: 'rgba(168, 85, 247, 0.3)',
+    palmFillRgba: 'rgba(168, 85, 247, 0.13)',
+    jointFillHex: '#FFFFFF',
+  },
+  zoom: {
+    strokeHex: COLOR_HAND_ZOOM_EMERALD,
+    glowRgba: 'rgba(52, 211, 153, 0.28)',
+    palmFillRgba: 'rgba(52, 211, 153, 0.13)',
+    jointFillHex: '#FFFFFF',
+  },
+  brake: {
+    strokeHex: COLOR_HAND_BRAKE_RED,
+    glowRgba: 'rgba(251, 113, 133, 0.3)',
+    palmFillRgba: 'rgba(251, 113, 133, 0.14)',
+    jointFillHex: '#FFFFFF',
+  },
+  delete: {
+    strokeHex: COLOR_HAND_DELETE_ORANGE,
+    glowRgba: 'rgba(255, 87, 34, 0.34)',
+    palmFillRgba: 'rgba(255, 87, 34, 0.16)',
+    jointFillHex: '#FFEDD5',
+  },
+};
 
-  return indices;
+function buildHand2DStyle(state: Hand2DStateKey, theme: HandOverlayTheme): Hand2DVisualStyle {
+  const spec = STATE_COLOR_SPEC[state];
+  return {
+    state,
+    active: state !== 'idle',
+    strokeHex: spec.strokeHex,
+    casingRgba: theme === 'light' ? CASING_LIGHT : CASING_DARK,
+    glowRgba: spec.glowRgba,
+    palmFillRgba: spec.palmFillRgba,
+    jointFillHex: spec.jointFillHex,
+  };
 }
 
-export function computeVisualPalmSpan(rawWorldPalmSpan: number): number {
-  if (!Number.isFinite(rawWorldPalmSpan) || rawWorldPalmSpan <= 0) {
-    return DEFAULT_VISUAL_PALM_SPAN;
+/**
+ * Bảng màu trạng thái khung xương tay 2D:
+ * - Idle / hover chưa kích hoạt cử chỉ / tay phụ nghỉ / pinch lockout → Vàng sáng (#FACC15)
+ * - Active → Đúng màu từng cử chỉ (zoom 2 tay, ném xóa góc, chụm xoay, kéo/chọn giữ, phanh 5 ngón)
+ */
+export function resolveHand2DStyle(input: Hand2DColorInput): Hand2DVisualStyle {
+  const theme: HandOverlayTheme = input.theme ?? 'dark';
+
+  if (input.isTwoHandZoom || input.gestureKind === 'two_hand_zoom') {
+    return buildHand2DStyle('zoom', theme);
   }
-  const scaled = rawWorldPalmSpan * HAND_VISUAL_SCALE;
-  return Math.min(MAX_VISUAL_PALM_SPAN, Math.max(MIN_VISUAL_PALM_SPAN, scaled));
+
+  if (!input.isPrimaryHand) {
+    return buildHand2DStyle('idle', theme);
+  }
+
+  if (
+    input.gestureKind === 'corner_delete' ||
+    (input.gestureKind === 'point_carry' && Boolean(input.cornerDeleteArmed))
+  ) {
+    return buildHand2DStyle('delete', theme);
+  }
+
+  if (
+    input.gestureKind === 'pinch_rotate' ||
+    (input.pose === 'pinch' &&
+      !input.lockout &&
+      (input.actionLock === 'auto' || input.actionLock === 'rotate'))
+  ) {
+    return buildHand2DStyle('pinch', theme);
+  }
+
+  if (
+    input.gestureKind === 'dwell' ||
+    input.gestureKind === 'point_carry' ||
+    input.gestureKind === 'flick'
+  ) {
+    return buildHand2DStyle('point', theme);
+  }
+
+  if (input.gestureKind === 'brake' || Boolean(input.brakeActive)) {
+    return buildHand2DStyle('brake', theme);
+  }
+
+  return buildHand2DStyle('idle', theme);
 }
 
+/** Ánh xạ trạng thái cử chỉ sang khóa thanh chú thích màu dưới màn hình. */
 export function resolveLegendKey(
   gestureKind: HoloGestureKind,
   primaryPose: PoseKind,
   actionLock: ActionLock,
   lockout = false,
+  brakeActive = false,
 ): LegendColorKey {
+  if (gestureKind === 'corner_delete') {
+    return 'delete';
+  }
   if (gestureKind === 'two_hand_zoom') {
     return 'zoom';
-  }
-  if (
-    gestureKind === 'hover' ||
-    gestureKind === 'dwell' ||
-    gestureKind === 'point_carry' ||
-    gestureKind === 'flick'
-  ) {
-    return 'point';
   }
   if (gestureKind === 'pinch_rotate') {
     return 'pinch';
   }
-  if (gestureKind === 'brake' || primaryPose === 'open') {
-    return 'brake';
-  }
-  if (primaryPose === 'point') {
+  if (gestureKind === 'dwell' || gestureKind === 'point_carry' || gestureKind === 'flick') {
     return 'point';
   }
-  if (primaryPose === 'pinch') {
-    if (lockout) {
-      return 'none';
-    }
+  if (gestureKind === 'brake' || brakeActive) {
+    return 'brake';
+  }
+  if (primaryPose === 'pinch' && !lockout) {
     return actionLock === 'auto' || actionLock === 'rotate' ? 'pinch' : 'none';
   }
   return 'none';
 }
 
-export function resolveTipAccent(
-  pose: PoseKind,
-  gestureKind: HoloGestureKind,
-  isTwoHandZoom: boolean,
-  actionLock: ActionLock,
-  lockout = false,
-): TipAccentVisual {
-  if (isTwoHandZoom || gestureKind === 'two_hand_zoom') {
-    return { kind: 'zoom', colorHex: COLOR_ACCENT_ZOOM, active: true };
+/**
+ * Tự giảm dần và tắt ngoại suy lead khi khoảng cách giữa 2 frame nhận tay thực > 60 ms
+ * (hoặc tuổi mẫu vượt 60 ms) để khung tay 2D luôn bám sát tay thật, không bị vọt lố.
+ */
+export function computeAdaptiveLeadTimeGain(
+  interFrameGapMs: number,
+  sampleAgeMs: number,
+  baseTimeGain = LEAD_TIME_GAIN,
+): number {
+  if (!Number.isFinite(baseTimeGain) || baseTimeGain <= 0) {
+    return 0;
   }
-  if (pose === 'pinch' || gestureKind === 'pinch_rotate') {
-    if (gestureKind !== 'pinch_rotate' && lockout) {
-      return { kind: 'none', colorHex: null, active: false };
-    }
-    if (actionLock === 'auto' || actionLock === 'rotate') {
-      return { kind: 'pinch', colorHex: COLOR_ACCENT_PINCH, active: true };
-    }
-    return { kind: 'none', colorHex: null, active: false };
-  }
-  if (
-    pose === 'point' ||
-    gestureKind === 'dwell' ||
-    gestureKind === 'point_carry' ||
-    gestureKind === 'flick'
-  ) {
-    return { kind: 'point', colorHex: COLOR_ACCENT_POINT, active: true };
-  }
-  if (pose === 'open' || gestureKind === 'brake') {
-    return { kind: 'brake', colorHex: COLOR_ACCENT_BRAKE, active: true };
-  }
-  return { kind: 'none', colorHex: null, active: false };
-}
+  const safeGap =
+    Number.isFinite(interFrameGapMs) && interFrameGapMs > 0 ? interFrameGapMs : 0;
+  const safeAge = Number.isFinite(sampleAgeMs) && sampleAgeMs > 0 ? sampleAgeMs : 0;
+  const worstSpanMs = Math.max(safeGap, safeAge);
 
-export function resolveArCursorVisual(
-  arCameraActive: boolean,
-  pose: PoseKind,
-  gestureKind: HoloGestureKind,
-  isTwoHandZoom: boolean,
-  actionLock: ActionLock,
-  lockout = false,
-): ArCursorVisual {
-  const accent = resolveTipAccent(pose, gestureKind, isTwoHandZoom, actionLock, lockout);
-  const isEngaged =
-    isTwoHandZoom ||
-    gestureKind === 'two_hand_zoom' ||
-    gestureKind === 'pinch_rotate' ||
-    gestureKind === 'dwell' ||
-    gestureKind === 'point_carry' ||
-    (pose === 'pinch' && accent.active);
-
-  return {
-    showHandMesh: !arCameraActive,
-    showArCursor: arCameraActive,
-    isEngaged,
-    ringScale: isEngaged ? AR_CURSOR_ACTIVE_SCALE : AR_CURSOR_IDLE_SCALE,
-    coreScale: isEngaged ? AR_CURSOR_CORE_ACTIVE_SCALE : AR_CURSOR_CORE_IDLE_SCALE,
-    colorHex: accent.colorHex ?? COLOR_CURSOR_IDLE,
-  };
+  if (worstSpanMs <= LEAD_GAP_ATTENUATE_START_MS) {
+    return baseTimeGain;
+  }
+  if (worstSpanMs >= LEAD_GAP_HARD_OFF_MS) {
+    return 0;
+  }
+  const t =
+    (worstSpanMs - LEAD_GAP_ATTENUATE_START_MS) /
+    (LEAD_GAP_HARD_OFF_MS - LEAD_GAP_ATTENUATE_START_MS);
+  return baseTimeGain * (1 - t);
 }
 
 function isotropicPalmDist(

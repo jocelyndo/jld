@@ -26,12 +26,25 @@ export type ActionLock = 'auto' | 'move' | 'rotate' | 'zoom';
 
 export type InteractionMode = 'direct' | 'focus';
 
+export type DeleteCorner = 'bottom_left' | 'bottom_right';
+
+export type CornerDeleteMode = 'drag' | 'flick';
+
+export interface CornerDeleteHint {
+  readonly active: boolean;
+  readonly targetCorner: DeleteCorner | null;
+  readonly mode: CornerDeleteMode | null;
+  readonly leftIntensity: number;
+  readonly rightIntensity: number;
+}
+
 export type HoloGestureKind =
   | 'idle'
   | 'hover'
   | 'dwell'
   | 'point_carry'
   | 'flick'
+  | 'corner_delete'
   | 'pinch_rotate'
   | 'two_hand_zoom'
   | 'brake';
@@ -41,6 +54,14 @@ export type Command =
   | { kind: 'select'; id: ObjectId }
   | { kind: 'move'; id: ObjectId; dx: number; dy: number; to?: ScreenPoint }
   | { kind: 'flick'; id: ObjectId; vx: number; vy: number }
+  | {
+      kind: 'delete';
+      id: ObjectId;
+      corner: DeleteCorner;
+      mode: CornerDeleteMode;
+      vx?: number;
+      vy?: number;
+    }
   | { kind: 'rotate'; dx: number; dy: number; id?: ObjectId }
   | { kind: 'spin'; velocity: number; velocityY?: number; id?: ObjectId }
   | { kind: 'grab'; points: readonly ScreenPoint[]; id?: ObjectId }
@@ -78,4 +99,5 @@ export interface GestureState {
   readonly edgeOrbitActive?: boolean;
   readonly activeTargetId?: ObjectId | null;
   readonly lockout?: boolean;
+  readonly cornerDeleteHint?: CornerDeleteHint;
 }

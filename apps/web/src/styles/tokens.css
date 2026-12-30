@@ -217,6 +217,7 @@ body {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  z-index: 2;
 }
 
 .vertex-labels-layer {
@@ -310,6 +311,47 @@ body {
   white-space: nowrap;
   pointer-events: none;
   z-index: 5;
+}
+
+.undo-delete-wrap {
+  position: absolute;
+  bottom: 106px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.undo-delete-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 14px;
+  border-radius: 999px;
+  border: 1.5px solid #ff5722;
+  background: var(--glass-bg);
+  color: var(--text);
+  backdrop-filter: blur(12px);
+  font-size: 0.84rem;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.undo-delete-text {
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.undo-delete-btn {
+  min-height: 34px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border-color: #facc15;
+  font-size: 0.82rem;
+  font-weight: 700;
+  pointer-events: auto;
 }
 
 .color-legend-bar {
@@ -580,6 +622,9 @@ button.btn-danger {
   }
   .color-legend-bar {
     bottom: 112px;
+  }
+  .undo-delete-wrap {
+    bottom: 158px;
   }
   .view-snap-pill {
     top: 108px;

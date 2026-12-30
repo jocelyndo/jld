@@ -169,6 +169,8 @@ describe('Golden Landmark Replay (Bất biến 1 — khóa hồi quy đa frame)'
       expect(releaseCmd.releaseSpeed).toBeDefined();
       expect(releaseCmd.releaseSpeed ?? 0).toBeGreaterThan(VIEW_SNAP_MAX_RELEASE_SPEED_RAD_S);
     }
+    // Kịch bản (a): xoay nhanh tại chỗ ở giữa màn hình KHÔNG bao giờ phát lệnh delete.
+    expect(firstRun.commands.some((c) => c.kind === 'delete')).toBe(false);
   });
 
   it('Kịch bản 2 (one_to_two_hand_zoom_and_return): chuyển 1->2 tay Zero-Jump, zoom tăng đơn điệu, hạ 1 tay xoay tiếp không lockout', () => {
@@ -285,5 +287,45 @@ describe('Golden Landmark Replay (Bất biến 1 — khóa hồi quy đa frame)'
         expect(Number.isFinite(cmd.dy)).toBe(true);
       }
     }
+  });
+
+  it('Kịch bản 4 (b - flick_to_bottom_left & right_corner_delete): gạt nhanh hướng 2 góc phát đúng 1 lệnh delete kèm góc đích', () => {
+    const leftScenario = getScenario('flick_to_bottom_left_corner_delete');
+    const leftRun = runScenario(leftScenario);
+    const leftReplay = runScenario(leftScenario);
+    expect(leftReplay.commands).toEqual(leftRun.commands);
+
+    const leftDeletes = leftRun.commands.filter(
+      (c): c is Extract<Command, { readonly kind: 'delete' }> => c.kind === 'delete',
+    );
+    expect(leftDeletes).toHaveLength(1);
+    expect(leftDeletes[0]?.id).toBe('cube-1');
+    expect(leftDeletes[0]?.corner).toBe('bottom_left');
+    expect(leftDeletes[0]?.mode).toBe('flick');
+    expect(leftRun.commands.some((c) => c.kind === 'flick')).toBe(false);
+
+    const rightScenario = getScenario('flick_to_bottom_right_corner_delete');
+    const rightRun = runScenario(rightScenario);
+    const rightDeletes = rightRun.commands.filter(
+      (c): c is Extract<Command, { readonly kind: 'delete' }> => c.kind === 'delete',
+    );
+    expect(rightDeletes).toHaveLength(1);
+    expect(rightDeletes[0]?.id).toBe('cube-1');
+    expect(rightDeletes[0]?.corner).toBe('bottom_right');
+    expect(rightDeletes[0]?.mode).toBe('flick');
+    expect(rightRun.commands.some((c) => c.kind === 'flick')).toBe(false);
+  });
+
+  it('Kịch bản 5 (c - corner_delete_cooldown_blocks_double_delete): cooldown chặn xóa kép liên tiếp 2 hình', () => {
+    const scenario = getScenario('corner_delete_cooldown_blocks_double_delete');
+    const run = runScenario(scenario);
+
+    const deletes = run.commands.filter(
+      (c): c is Extract<Command, { readonly kind: 'delete' }> => c.kind === 'delete',
+    );
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]?.id).toBe('pyramid-1');
+    expect(deletes[0]?.corner).toBe('bottom_left');
+    expect(encodeCommandRle(run.commands)).toEqual(scenario.expectedCommandRle);
   });
 });

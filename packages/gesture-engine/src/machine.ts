@@ -1,5 +1,12 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import {
+  computeCornerDeleteHint,
+  detectCornerVelocityFlick,
+  IDLE_CORNER_DELETE_HINT,
+  isInDeleteCooldown,
+  updateDragCornerArm,
+} from './corner-delete';
+import {
   axisAssist,
   EDGE_ORBIT_MAX_DT_MS,
   edgeOrbitVelocity,
@@ -18,6 +25,8 @@ import { ROTATE_DRAG_RAD_PER_UNIT } from './view-snap';
 import type {
   ActionLock,
   Command,
+  CornerDeleteHint,
+  DeleteCorner,
   GestureMode,
   GestureState,
   HandFrame,
@@ -57,12 +66,15 @@ interface VelocitySample {
   readonly dx: number;
   readonly dy: number;
   readonly dtMs: number;
+  readonly x0: number;
+  readonly y0: number;
 }
 
 export interface GestureInternalState {
   readonly lastTimestampMs: number | null;
   readonly lastSeenMs: number | null;
   readonly lastHandCount: number;
+  readonly aspectRatio: number;
   readonly primaryHandedness: Handedness | null;
   readonly lastPrimaryPalm: ScreenPoint | null;
   readonly lastSecondaryPalm: ScreenPoint | null;
@@ -91,6 +103,9 @@ export interface GestureInternalState {
   readonly dragTrail: readonly VelocitySample[];
   readonly rotateTrail: readonly VelocitySample[];
   readonly lastReleaseMs: number | null;
+  readonly lastDeleteMs: number | null;
+  readonly armedDeleteCorner: DeleteCorner | null;
+  readonly cornerDeleteHint: CornerDeleteHint;
   readonly brakeAnchor: ScreenPoint | null;
   readonly stillSinceMs: number | null;
   readonly brakeLatched: boolean;
@@ -154,6 +169,7 @@ const EMPTY_INTERNAL: GestureInternalState = {
   lastTimestampMs: null,
   lastSeenMs: null,
   lastHandCount: 0,
+  aspectRatio: 1,
   primaryHandedness: null,
   lastPrimaryPalm: null,
   lastSecondaryPalm: null,
@@ -182,6 +198,9 @@ const EMPTY_INTERNAL: GestureInternalState = {
   dragTrail: [],
   rotateTrail: [],
   lastReleaseMs: null,
+  lastDeleteMs: null,
+  armedDeleteCorner: null,
+  cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
   brakeAnchor: null,
   stillSinceMs: null,
   brakeLatched: false,
@@ -200,6 +219,7 @@ function withInternal(
     edgeOrbitActive: internal.edgeOrbitActive,
     activeTargetId: internal.targetId,
     lockout: internal.lockout,
+    cornerDeleteHint: internal.cornerDeleteHint,
     confirmedPose: internal.confirmedPose,
     internal,
   };
@@ -218,6 +238,7 @@ export function createGestureState(
     edgeOrbitActive: false,
     activeTargetId: null,
     lockout: false,
+    cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
     confirmedPose: 'none',
     internal: EMPTY_INTERNAL,
   };
@@ -421,17 +442,29 @@ function resolvePinchTargetId(
   return null;
 }
 
-function computeWindowVelocity(
+interface WindowMotion {
+  readonly vx: number;
+  readonly vy: number;
+  readonly travelX: number;
+  readonly travelY: number;
+  readonly origin: ScreenPoint;
+}
+
+function computeWindowMotion(
   samples: readonly VelocitySample[],
   nowMs: number,
   windowMs: number,
   maxIdleMs: number,
-): { readonly vx: number; readonly vy: number } | null {
+): WindowMotion | null {
   const lastSample = samples[samples.length - 1];
   if (!lastSample || nowMs - lastSample.t > maxIdleMs) {
     return null;
   }
   const recent = samples.filter((s) => lastSample.t - s.t <= windowMs);
+  const firstSample = recent[0];
+  if (!firstSample) {
+    return null;
+  }
   let sumDx = 0;
   let sumDy = 0;
   let totalMs = 0;
@@ -446,7 +479,20 @@ function computeWindowVelocity(
   return {
     vx: (sumDx * MS_PER_SECOND) / totalMs,
     vy: (sumDy * MS_PER_SECOND) / totalMs,
+    travelX: sumDx,
+    travelY: sumDy,
+    origin: { x: firstSample.x0, y: firstSample.y0 },
   };
+}
+
+function computeWindowVelocity(
+  samples: readonly VelocitySample[],
+  nowMs: number,
+  windowMs: number,
+  maxIdleMs: number,
+): { readonly vx: number; readonly vy: number } | null {
+  const motion = computeWindowMotion(samples, nowMs, windowMs, maxIdleMs);
+  return motion ? { vx: motion.vx, vy: motion.vy } : null;
 }
 
 function isValidTwoHandPair(
@@ -485,17 +531,62 @@ function releaseCurrent(
   lockout: boolean,
 ): GestureInternalState {
   if (s.engagement === 'idle') {
-    return { ...s, lockout };
+    return {
+      ...s,
+      lockout,
+      armedDeleteCorner: null,
+      cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
+    };
   }
   const targetId = s.targetId;
   let nextKind: HoloGestureKind = 'idle';
   let nextLockout = lockout;
+  let nextLastDeleteMs = s.lastDeleteMs;
   let releaseSpeed: number | undefined;
 
   if (emitInertia && s.engagement === 'point_carry' && targetId !== null) {
-    const vel = computeWindowVelocity(s.dragTrail, nowMs, FLICK_WINDOW_MS, FLICK_MAX_IDLE_MS);
-    if (vel && Math.hypot(vel.vx, vel.vy) >= FLICK_MIN_SPEED) {
-      commands.push({ kind: 'flick', id: targetId, vx: vel.vx, vy: vel.vy });
+    const inCooldown = isInDeleteCooldown(s.lastDeleteMs, nowMs);
+    const motion = computeWindowMotion(s.dragTrail, nowMs, FLICK_WINDOW_MS, FLICK_MAX_IDLE_MS);
+    const flickMatch = motion
+      ? detectCornerVelocityFlick({
+          origin: motion.origin,
+          vx: motion.vx,
+          vy: motion.vy,
+          travelX: motion.travelX,
+          travelY: motion.travelY,
+          aspectRatio: s.aspectRatio,
+        })
+      : null;
+
+    if (!inCooldown && s.armedDeleteCorner !== null) {
+      commands.push({
+        kind: 'delete',
+        id: targetId,
+        corner: s.armedDeleteCorner,
+        mode: 'drag',
+      });
+      nextKind = 'corner_delete';
+      nextLockout = true;
+      nextLastDeleteMs = nowMs;
+    } else if (!inCooldown && flickMatch !== null && motion !== null) {
+      commands.push({
+        kind: 'delete',
+        id: targetId,
+        corner: flickMatch.corner,
+        mode: 'flick',
+        vx: motion.vx,
+        vy: motion.vy,
+      });
+      nextKind = 'corner_delete';
+      nextLockout = true;
+      nextLastDeleteMs = nowMs;
+    } else if (
+      s.armedDeleteCorner === null &&
+      flickMatch === null &&
+      motion &&
+      Math.hypot(motion.vx, motion.vy) >= FLICK_MIN_SPEED
+    ) {
+      commands.push({ kind: 'flick', id: targetId, vx: motion.vx, vy: motion.vy });
       nextKind = 'flick';
       nextLockout = true;
     }
@@ -543,6 +634,9 @@ function releaseCurrent(
     dragTrail: [],
     rotateTrail: [],
     lastReleaseMs: nowMs,
+    lastDeleteMs: nextLastDeleteMs,
+    armedDeleteCorner: null,
+    cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
   };
 }
 
@@ -610,7 +704,7 @@ function updateTwoHandTransform(
       const rawDtMs = Math.max(1, nowMs - prev.mid.x.t);
       nextRotateTrail = [
         ...nextRotateTrail,
-        { t: nowMs, dx: stepRad / ROTATE_DRAG_RAD_PER_UNIT, dy: 0, dtMs: rawDtMs },
+        { t: nowMs, dx: stepRad / ROTATE_DRAG_RAD_PER_UNIT, dy: 0, dtMs: rawDtMs, x0: 0, y0: 0 },
       ];
       const factor = Math.min(MAX_ZOOM_FACTOR, Math.max(MIN_ZOOM_FACTOR, span / prevSpan));
       const panX = nextRef.mid.x.x - prev.mid.x.x;
@@ -652,53 +746,107 @@ function updatePointCarry(
   nowMs: number,
   aspectRatio: number,
   commands: Command[],
+  rawPoint: boolean,
 ): GestureInternalState {
+  const keepMs = Math.max(FLICK_WINDOW_MS, FLICK_MAX_IDLE_MS);
+  if (!rawPoint) {
+    // Tay đang bung ra (chờ debounce đổi dáng): giữ nguyên dragPoint/armedDeleteCorner và không ghi nhiễu giật ngón vào dragTrail.
+    return {
+      ...clearDwell(s),
+      dragTrail: s.dragTrail.filter((item) => nowMs - item.t <= keepMs),
+    };
+  }
+
   const prev = s.dragPoint;
   const next = filterPoint(prev, sourcePoint, nowMs, DRAG_CUTOFF_HZ, DRAG_BETA, aspectRatio);
+  const curPt: ScreenPoint = { x: next.x.x, y: next.y.x };
+  const inCooldown = isInDeleteCooldown(s.lastDeleteMs, nowMs);
+  const armedCorner =
+    targetId !== null ? updateDragCornerArm(curPt, s.armedDeleteCorner, aspectRatio) : null;
 
   const base: GestureInternalState = {
     ...clearDwell(s),
     dragPoint: next,
     hoveredId: targetId,
+    armedDeleteCorner: armedCorner,
     gestureKind: 'point_carry',
   };
 
   if (!prev || targetId === null) {
-    return base;
+    const hint = computeCornerDeleteHint({
+      active: targetId !== null,
+      point: curPt,
+      armedCorner,
+      flickCorner: null,
+      inCooldown,
+      aspectRatio,
+    });
+    return {
+      ...base,
+      cornerDeleteHint: hint,
+      gestureKind: hint.targetCorner !== null ? 'corner_delete' : 'point_carry',
+    };
   }
 
   const dx = next.x.x - prev.x.x;
   const dy = next.y.x - prev.y.x;
   const dtMs = Math.max(1, nowMs - prev.x.t);
   const dist = Math.hypot(dx, dy);
-  const keepMs = Math.max(FLICK_WINDOW_MS, FLICK_MAX_IDLE_MS);
-  if (dist < MOVE_DEADZONE_SCREEN || dist > MAX_STEP_SCREEN) {
-    return {
-      ...base,
-      dragTrail: s.dragTrail.filter((item) => nowMs - item.t <= keepMs),
+  let nextTrail = s.dragTrail.filter((item) => nowMs - item.t <= keepMs);
+
+  if (dist >= MOVE_DEADZONE_SCREEN && dist <= MAX_STEP_SCREEN) {
+    commands.push(
+      s.dragAnchored
+        ? {
+            kind: 'move',
+            id: targetId,
+            dx,
+            dy,
+            to: curPt,
+          }
+        : {
+            kind: 'move',
+            id: targetId,
+            dx,
+            dy,
+          },
+    );
+    const sample: VelocitySample = {
+      t: nowMs,
+      dx,
+      dy,
+      dtMs,
+      x0: prev.x.x,
+      y0: prev.y.x,
     };
+    nextTrail = [...nextTrail, sample];
   }
 
-  commands.push(
-    s.dragAnchored
-      ? {
-          kind: 'move',
-          id: targetId,
-          dx,
-          dy,
-          to: { x: next.x.x, y: next.y.x },
-        }
-      : {
-          kind: 'move',
-          id: targetId,
-          dx,
-          dy,
-        },
-  );
-  const sample: VelocitySample = { t: nowMs, dx, dy, dtMs };
+  const motion = computeWindowMotion(nextTrail, nowMs, FLICK_WINDOW_MS, FLICK_MAX_IDLE_MS);
+  const flickPreview = motion
+    ? detectCornerVelocityFlick({
+        origin: motion.origin,
+        vx: motion.vx,
+        vy: motion.vy,
+        travelX: motion.travelX,
+        travelY: motion.travelY,
+        aspectRatio,
+      })
+    : null;
+  const hint = computeCornerDeleteHint({
+    active: true,
+    point: curPt,
+    armedCorner,
+    flickCorner: flickPreview?.corner ?? null,
+    inCooldown,
+    aspectRatio,
+  });
+
   return {
     ...base,
-    dragTrail: [...s.dragTrail.filter((item) => nowMs - item.t <= keepMs), sample],
+    dragTrail: nextTrail,
+    cornerDeleteHint: hint,
+    gestureKind: hint.targetCorner !== null ? 'corner_delete' : 'point_carry',
   };
 }
 
@@ -780,7 +928,7 @@ function updatePinchRotate(
   );
   // Phần tự xoay vùng biên không đưa vào rotateTrail để thả tay ở biên dừng ngay, không sinh spin.
   const nextTrail = handValid
-    ? [...trail, { t: nowMs, dx: handDx, dy: handDy, dtMs: Math.max(1, rawDtMs) }]
+    ? [...trail, { t: nowMs, dx: handDx, dy: handDy, dtMs: Math.max(1, rawDtMs), x0: 0, y0: 0 }]
     : trail;
   return {
     ...base,
@@ -878,6 +1026,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
     lastTimestampMs: nowMs,
     lastSeenMs: nowMs,
     lastHandCount: hands.length,
+    aspectRatio,
     lastPrimaryPalm: { x: primary.info.palmCenter.x, y: primary.info.palmCenter.y },
     lastSecondaryPalm: secondary
       ? { x: secondary.info.palmCenter.x, y: secondary.info.palmCenter.y }
@@ -1095,7 +1244,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
   const isPointPose = primary.track.confirmed === 'point';
   const wantsRotate = allowRotate && !s.lockout && primary.track.confirmed === 'pinch';
 
-  // --- (P2a) 🟡 ĐANG MANG HÌNH BẰNG 1 NGÓN TRỎ (point_carry): dời tự do 1:1 & flick khi thả ---
+  // --- (P2a) 🟡 ĐANG MANG HÌNH BẰNG 1 NGÓN TRỎ (point_carry): dời tự do 1:1 & flick/xóa góc khi thả ---
   if (s.engagement === 'point_carry') {
     if (isPointPose && allowMove) {
       const updated = updatePointCarry(
@@ -1105,6 +1254,7 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
         nowMs,
         aspectRatio,
         commands,
+        primary.info.pose === 'point',
       );
       return { state: withInternal(state, updated), commands };
     }
@@ -1197,15 +1347,26 @@ export function step(state: GestureMachineState, frame: HandFrame): StepOutput {
           if (elapsed >= POINT_DWELL_MS) {
             commands.push({ kind: 'select', id: hoveredId });
             commands.push({ kind: 'grab', id: hoveredId, points: [pointerPos] });
+            const startArmed = updateDragCornerArm(pointerPos, null, aspectRatio);
+            const startHint = computeCornerDeleteHint({
+              active: true,
+              point: pointerPos,
+              armedCorner: startArmed,
+              flickCorner: null,
+              inCooldown: isInDeleteCooldown(basePoint.lastDeleteMs, nowMs),
+              aspectRatio,
+            });
             return {
               state: withInternal(state, {
                 ...clearDwell(basePoint),
                 engagement: 'point_carry',
-                gestureKind: 'point_carry',
+                gestureKind: startHint.targetCorner !== null ? 'corner_delete' : 'point_carry',
                 pinching: false,
                 dragAnchored: true,
                 targetId: hoveredId,
                 hoveredId,
+                armedDeleteCorner: startArmed,
+                cornerDeleteHint: startHint,
                 dragPoint: filterPoint(
                   null,
                   pointerPos,
