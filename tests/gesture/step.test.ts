@@ -31,15 +31,57 @@ function projectByAspect(frame: HandFrame, aspectRatio: number): HandFrame {
 }
 
 describe('T1-G bộ lọc oneEuro', () => {
-  it('xử lý an toàn dt <= 0, NaN/Infinity và đặt lại sau khoảng mất dấu', () => {
+  it('xử lý an toàn dt <= 0, NaN/Infinity, tham số biên xấu và đặt lại sau khoảng mất dấu', () => {
     const s0 = oneEuro(null, 0.5, 100);
     expect(s0).toEqual({ t: 100, x: 0.5, dx: 0 });
     expect(oneEuro(s0, 0.9, 100)).toBe(s0);
     expect(oneEuro(s0, 0.9, 80)).toBe(s0);
     expect(oneEuro(s0, Number.NaN, 120)).toBe(s0);
     expect(oneEuro(s0, 0.6, Number.POSITIVE_INFINITY)).toBe(s0);
+
+    const badParams = oneEuro(s0, 0.6, 140, Number.NaN, -5, Number.NaN);
+    expect(Number.isFinite(badParams.x)).toBe(true);
+    expect(Number.isFinite(badParams.dx)).toBe(true);
+
     const later = 100 + FILTER_RESET_GAP_MS + 50;
     expect(oneEuro(s0, 0.2, later)).toEqual({ t: later, x: 0.2, dx: 0 });
+  });
+
+  it('ổn định rõ rệt khi đứng yên có rung nhiễu ở 20 Hz', () => {
+    let state = oneEuro(null, 0.5, 0, 1.4, 14, 2.0);
+    let minOut = Number.POSITIVE_INFINITY;
+    let maxOut = Number.NEGATIVE_INFINITY;
+    const rawAmp = 0.004;
+
+    for (let i = 1; i <= 30; i += 1) {
+      const noisy = 0.5 + (i % 2 === 0 ? rawAmp : -rawAmp);
+      state = oneEuro(state, noisy, i * 50, 1.4, 14, 2.0);
+      if (i >= 10) {
+        minOut = Math.min(minOut, state.x);
+        maxOut = Math.max(maxOut, state.x);
+      }
+    }
+
+    const rawPeakToPeak = rawAmp * 2;
+    const filteredPeakToPeak = maxOut - minOut;
+    expect(filteredPeakToPeak).toBeLessThan(rawPeakToPeak * 0.45);
+  });
+
+  it('phản hồi nhanh khi vẩy nhờ thành phần beta thích ứng', () => {
+    let fastState = oneEuro(null, 0, 0, 1.4, 14, 2.0);
+    let slowState = oneEuro(null, 0, 0, 1.4, 0, 2.0);
+    let target = 0;
+
+    for (let i = 1; i <= 6; i += 1) {
+      target = i * 0.04;
+      fastState = oneEuro(fastState, target, i * 40, 1.4, 14, 2.0);
+      slowState = oneEuro(slowState, target, i * 40, 1.4, 0, 2.0);
+    }
+
+    const fastLag = Math.abs(target - fastState.x);
+    const slowLag = Math.abs(target - slowState.x);
+    expect(fastLag).toBeLessThan(0.015);
+    expect(fastLag).toBeLessThan(slowLag * 0.5);
   });
 });
 

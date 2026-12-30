@@ -1,5 +1,5 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
-import type { Command, ObjectId } from '@jld/gesture-engine';
+import { ROTATE_DRAG_RAD_PER_UNIT, type Command, type ObjectId } from '@jld/gesture-engine';
 
 interface PointerPoint {
   readonly x: number;
@@ -33,6 +33,7 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
   let wasTwoFinger = false;
   let dragMode: 'rotate' | 'move' = 'rotate';
   let activeDragId: ObjectId | null = null;
+  let didDrag = false;
 
   const getScaleDimension = (): number =>
     Math.max(200, Math.min(element.clientWidth || 400, element.clientHeight || 400));
@@ -60,6 +61,7 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
 
     if (pointers.size === 1) {
       wasTwoFinger = false;
+      didDrag = false;
       activeDragId = onPick?.(event.clientX, event.clientY) ?? null;
       dragMode = event.button === 2 || event.shiftKey ? 'move' : 'rotate';
       onCommand(activeDragId !== null ? { kind: 'brake', id: activeDragId } : { kind: 'brake' });
@@ -98,6 +100,7 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
       if (dx === 0 && dy === 0) {
         return;
       }
+      didDrag = true;
       onCommand({ kind: 'move', id: activeDragId, dx, dy });
       smoothedVx =
         smoothedVx * (1 - VELOCITY_SMOOTH_FACTOR) + (dx / dtSec) * VELOCITY_SMOOTH_FACTOR;
@@ -112,6 +115,7 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
     if (dx === 0 && dy === 0) {
       return;
     }
+    didDrag = true;
     onCommand(
       activeDragId !== null
         ? { kind: 'rotate', id: activeDragId, dx, dy }
@@ -131,16 +135,26 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
     }
 
     if (pointers.size === 0) {
-      if (!wasTwoFinger) {
+      if (!wasTwoFinger && didDrag) {
         if (dragMode === 'move' && activeDragId !== null) {
           if (Math.hypot(smoothedVx, smoothedVy) >= POINTER_FLICK_THRESHOLD) {
             onCommand({ kind: 'flick', id: activeDragId, vx: smoothedVx, vy: smoothedVy });
           }
-        } else if (Math.hypot(smoothedVx, smoothedVy) >= POINTER_SPIN_THRESHOLD) {
+          onCommand({ kind: 'release', id: activeDragId });
+        } else {
+          const speedUnits = Math.hypot(smoothedVx, smoothedVy);
+          if (speedUnits >= POINTER_SPIN_THRESHOLD) {
+            onCommand(
+              activeDragId !== null
+                ? { kind: 'spin', id: activeDragId, velocity: smoothedVx, velocityY: smoothedVy }
+                : { kind: 'spin', velocity: smoothedVx, velocityY: smoothedVy },
+            );
+          }
+          const releaseSpeed = speedUnits * ROTATE_DRAG_RAD_PER_UNIT;
           onCommand(
             activeDragId !== null
-              ? { kind: 'spin', id: activeDragId, velocity: smoothedVx, velocityY: smoothedVy }
-              : { kind: 'spin', velocity: smoothedVx, velocityY: smoothedVy },
+              ? { kind: 'release', id: activeDragId, releaseSpeed }
+              : { kind: 'release', releaseSpeed },
           );
         }
       }
@@ -148,6 +162,7 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
       smoothedVy = 0;
       lastPinchDist = 0;
       wasTwoFinger = false;
+      didDrag = false;
       activeDragId = null;
     } else if (pointers.size === 1) {
       lastPinchDist = 0;

@@ -14,10 +14,15 @@ import {
 } from '../metrics';
 import {
   computeScaledSize,
+  createGpuSlowGuardState,
   createLandmarker,
+  disposeAndTerminateWorker,
+  evaluateGpuSlowGuard,
   extractErrorParts,
+  formatDelegateLabel,
   HAND_CONNECTIONS,
   INPUT_SIZE_BALANCED_PX,
+  INPUT_SIZE_COMPACT_PX,
   INPUT_SIZE_FAST_PX,
   type DelegatePreference,
   type HandCountOption,
@@ -87,41 +92,68 @@ function isStreamLive(stream: MediaStream | null): boolean {
   return stream.getVideoTracks().some((track) => track.readyState === 'live');
 }
 
-function blendHands(
-  prev: readonly (readonly Point2D[])[],
+interface MutablePoint2D {
+  x: number;
+  y: number;
+}
+
+function blendHandsInPlace(
+  buffer: MutablePoint2D[][],
   target: readonly (readonly Point2D[])[],
   alpha: number,
-): readonly (readonly Point2D[])[] {
-  if (target.length === 0 || alpha >= 1 || prev.length !== target.length) {
-    return target;
-  }
-  return target.map((hand, handIdx) => {
-    const prevHand = prev[handIdx];
-    if (!prevHand || prevHand.length !== hand.length) {
-      return hand;
+  resetFromPrev: boolean,
+): number {
+  const handCount = target.length;
+  for (let h = 0; h < handCount; h += 1) {
+    const srcHand = target[h];
+    if (!srcHand) {
+      continue;
     }
-    return hand.map((pt, ptIdx) => {
-      const prevPt = prevHand[ptIdx];
-      if (!prevPt) {
-        return pt;
+    let dstHand = buffer[h];
+    if (!dstHand) {
+      dstHand = [];
+      buffer[h] = dstHand;
+    }
+    const len = srcHand.length;
+    const snapAll = resetFromPrev || alpha >= 1 || dstHand.length !== len;
+    if (dstHand.length < len) {
+      for (let i = dstHand.length; i < len; i += 1) {
+        dstHand.push({ x: 0, y: 0 });
       }
-      return {
-        x: prevPt.x + (pt.x - prevPt.x) * alpha,
-        y: prevPt.y + (pt.y - prevPt.y) * alpha,
-      };
-    });
-  });
+    } else if (dstHand.length > len) {
+      dstHand.length = len;
+    }
+    for (let i = 0; i < len; i += 1) {
+      const pt = srcHand[i];
+      const dst = dstHand[i];
+      if (!pt || !dst) {
+        continue;
+      }
+      if (snapAll) {
+        dst.x = pt.x;
+        dst.y = pt.y;
+      } else {
+        dst.x += (pt.x - dst.x) * alpha;
+        dst.y += (pt.y - dst.y) * alpha;
+      }
+    }
+  }
+  return handCount;
 }
 
 export function Spike() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
+  const overlayCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const overlayCtxCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayDirtyRef = useRef<boolean>(false);
   const streamRef = useRef<MediaStream | null>(null);
   const scaleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const targetHandsRef = useRef<readonly (readonly Point2D[])[]>([]);
-  const displayHandsRef = useRef<readonly (readonly Point2D[])[]>([]);
+  const displayHandsBufRef = useRef<MutablePoint2D[][]>([]);
+  const displayHandCountRef = useRef<number>(0);
   const lastDrawTimeRef = useRef<number>(0);
-  const isRequestingCameraRef = useRef(false);
+  const autoCpuSessionRef = useRef<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
   const supportsResizeBitmapRef = useRef<boolean>(true);
   const resetMetricsFlagRef = useRef<boolean>(false);
@@ -129,7 +161,7 @@ export function Spike() {
   const [mode, setMode] = useState<RunMode>('off');
   const [maxHands, setMaxHands] = useState<HandCountOption>(2);
   const [delegatePref, setDelegatePref] = useState<DelegatePreference>('AUTO');
-  const [inputMaxSide, setInputMaxSide] = useState<InputSizeOption>(INPUT_SIZE_FAST_PX);
+  const [inputMaxSide, setInputMaxSide] = useState<InputSizeOption>(INPUT_SIZE_COMPACT_PX);
   const [isSwitching, setIsSwitching] = useState(false);
   const [fallbackReason, setFallbackReason] = useState<string | undefined>(undefined);
   const [copyNotice, setCopyNotice] = useState('');
@@ -144,13 +176,18 @@ export function Spike() {
 
   const clearOverlay = useCallback((): void => {
     targetHandsRef.current = [];
-    displayHandsRef.current = [];
+    displayHandCountRef.current = 0;
     lastDrawTimeRef.current = 0;
+    overlayDirtyRef.current = false;
     const canvas = overlayRef.current;
     if (!canvas) {
       return;
     }
-    const ctx = canvas.getContext('2d');
+    if (overlayCtxCanvasRef.current !== canvas) {
+      overlayCtxCanvasRef.current = canvas;
+      overlayCtxRef.current = canvas.getContext('2d');
+    }
+    const ctx = overlayCtxRef.current;
     if (ctx) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
@@ -183,28 +220,41 @@ export function Spike() {
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
+      overlayDirtyRef.current = true;
     }
-    const ctx = canvas.getContext('2d');
+    if (overlayCtxCanvasRef.current !== canvas) {
+      overlayCtxCanvasRef.current = canvas;
+      overlayCtxRef.current = canvas.getContext('2d');
+    }
+    const ctx = overlayCtxRef.current;
     if (!ctx) {
       return;
     }
-    ctx.clearRect(0, 0, width, height);
 
     const targetHands = targetHandsRef.current;
     if (targetHands.length === 0) {
-      displayHandsRef.current = [];
+      displayHandCountRef.current = 0;
       lastDrawTimeRef.current = nowMs;
+      if (overlayDirtyRef.current) {
+        ctx.clearRect(0, 0, width, height);
+        overlayDirtyRef.current = false;
+      }
       return;
     }
+
+    ctx.clearRect(0, 0, width, height);
+    overlayDirtyRef.current = true;
 
     const prevTime = lastDrawTimeRef.current;
     const dtSec = prevTime > 0 ? Math.min(0.1, Math.max(0, (nowMs - prevTime) / 1000)) : 1;
     lastDrawTimeRef.current = nowMs;
     const alpha = reducedMotion ? 1 : 1 - Math.exp(-OVERLAY_SMOOTH_RATE * dtSec);
-    const hands = blendHands(displayHandsRef.current, targetHands, alpha);
-    displayHandsRef.current = hands;
+    const resetFromPrev = displayHandCountRef.current !== targetHands.length;
+    const handCount = blendHandsInPlace(displayHandsBufRef.current, targetHands, alpha, resetFromPrev);
+    displayHandCountRef.current = handCount;
+    const hands = displayHandsBufRef.current;
 
-    for (let handIndex = 0; handIndex < hands.length; handIndex += 1) {
+    for (let handIndex = 0; handIndex < handCount; handIndex += 1) {
       const hand = hands[handIndex];
       if (!hand) {
         continue;
@@ -294,6 +344,7 @@ export function Spike() {
 
     let dead = false;
     let busy = false;
+    let recovering = false;
     let rafId = 0;
     let vfcId: number | null = null;
     let videoFrameSeq = 0;
@@ -302,6 +353,9 @@ export function Spike() {
     let rafFrames = 0;
     let detectHits = 0;
     let lastMs = 0;
+    let lastBitmapMs = 0;
+    let pendingBitmapMs = 0;
+    let lastLoopMs = 0;
     let lastHandsCount = 0;
     let lastInputWidth = 0;
     let lastInputHeight = 0;
@@ -310,12 +364,16 @@ export function Spike() {
     let lastTwoHandAtMs = -1;
     let lastMetricsTick = performance.now();
     const msWindow: number[] = [];
+    const bitmapMsWindow: number[] = [];
+    const loopMsWindow: number[] = [];
     const twoHandMsWindow: number[] = [];
+    const twoHandLoopMsWindow: number[] = [];
     const twoHandDeltaWindow: number[] = [];
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     let worker: Worker | undefined;
     let mainHandle: LandmarkerHandle | undefined;
+    const mainGpuGuard = createGpuSlowGuardState();
 
     const alreadyStreaming = isStreamLive(streamRef.current);
     clearOverlay();
@@ -365,11 +423,9 @@ export function Spike() {
       dead = true;
       cancelAnimationFrame(rafId);
       cancelVideoCallback();
-      if (worker) {
-        worker.postMessage({ type: 'dispose' });
-        worker.terminate();
-        worker = undefined;
-      }
+      const oldWorker = worker;
+      worker = undefined;
+      void disposeAndTerminateWorker(oldWorker);
       mainHandle?.model.close();
       mainHandle = undefined;
       stopCameraStream();
@@ -384,15 +440,20 @@ export function Spike() {
 
     const recordDetection = (
       elapsedMs: number,
+      bitmapMs: number,
+      capturedAtMs: number,
       hands: readonly (readonly Point2D[])[],
       delegate: string,
       inputWidth: number,
       inputHeight: number,
     ): void => {
       const now = performance.now();
+      const loopMs = Math.max(elapsedMs, now - capturedAtMs);
       busy = false;
       detectHits += 1;
       lastMs = elapsedMs;
+      lastBitmapMs = bitmapMs;
+      lastLoopMs = loopMs;
       lastHandsCount = hands.length;
       lastDelegate = delegate;
       lastInputWidth = inputWidth;
@@ -401,10 +462,22 @@ export function Spike() {
       if (msWindow.length > METRICS_WINDOW_SIZE) {
         msWindow.shift();
       }
+      bitmapMsWindow.push(bitmapMs);
+      if (bitmapMsWindow.length > METRICS_WINDOW_SIZE) {
+        bitmapMsWindow.shift();
+      }
+      loopMsWindow.push(loopMs);
+      if (loopMsWindow.length > METRICS_WINDOW_SIZE) {
+        loopMsWindow.shift();
+      }
       if (hands.length === 2) {
         twoHandMsWindow.push(elapsedMs);
         if (twoHandMsWindow.length > METRICS_WINDOW_SIZE) {
           twoHandMsWindow.shift();
+        }
+        twoHandLoopMsWindow.push(loopMs);
+        if (twoHandLoopMsWindow.length > METRICS_WINDOW_SIZE) {
+          twoHandLoopMsWindow.shift();
         }
         if (lastTwoHandAtMs > 0) {
           const deltaMs = now - lastTwoHandAtMs;
@@ -441,6 +514,7 @@ export function Spike() {
       }
       const surface = getScaleCanvas(width, height);
       if (surface) {
+        surface.ctx.imageSmoothingQuality = 'low';
         surface.ctx.drawImage(video, 0, 0, width, height);
         return createImageBitmap(surface.canvas);
       }
@@ -459,7 +533,10 @@ export function Spike() {
       if (resetMetricsFlagRef.current) {
         resetMetricsFlagRef.current = false;
         msWindow.length = 0;
+        bitmapMsWindow.length = 0;
+        loopMsWindow.length = 0;
         twoHandMsWindow.length = 0;
+        twoHandLoopMsWindow.length = 0;
         twoHandDeltaWindow.length = 0;
         lastTwoHandAtMs = -1;
       }
@@ -475,9 +552,17 @@ export function Spike() {
           currentMs: lastMs,
           p50Ms: computePercentile(msWindow, P50_QUANTILE),
           p95Ms: computePercentile(msWindow, P95_QUANTILE),
+          bitmapCurrentMs: lastBitmapMs,
+          bitmapP50Ms: computePercentile(bitmapMsWindow, P50_QUANTILE),
+          bitmapP95Ms: computePercentile(bitmapMsWindow, P95_QUANTILE),
+          loopCurrentMs: lastLoopMs,
+          loopP50Ms: computePercentile(loopMsWindow, P50_QUANTILE),
+          loopP95Ms: computePercentile(loopMsWindow, P95_QUANTILE),
           twoHandHz,
           twoHandP50Ms: computePercentile(twoHandMsWindow, P50_QUANTILE),
           twoHandP95Ms: computePercentile(twoHandMsWindow, P95_QUANTILE),
+          twoHandLoopP50Ms: computePercentile(twoHandLoopMsWindow, P50_QUANTILE),
+          twoHandLoopP95Ms: computePercentile(twoHandLoopMsWindow, P95_QUANTILE),
           twoHandSamples: twoHandMsWindow.length,
           delegate: lastDelegate,
           inputWidth: lastInputWidth,
@@ -494,7 +579,11 @@ export function Spike() {
 
       const video = videoRef.current;
       if (
+        document.hidden ||
+        recovering ||
         !video ||
+        video.paused ||
+        video.ended ||
         video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
         video.videoWidth === 0 ||
         video.videoHeight === 0 ||
@@ -519,13 +608,16 @@ export function Spike() {
       const scaled = computeScaledSize(video.videoWidth, video.videoHeight, inputMaxSide);
 
       if (mainHandle) {
+        const captureStartedAt = performance.now();
         const surface = getScaleCanvas(scaled.width, scaled.height);
         const source: HTMLCanvasElement | HTMLVideoElement = surface ? surface.canvas : video;
         const actualWidth = surface ? scaled.width : video.videoWidth;
         const actualHeight = surface ? scaled.height : video.videoHeight;
         if (surface) {
+          surface.ctx.imageSmoothingQuality = 'low';
           surface.ctx.drawImage(video, 0, 0, scaled.width, scaled.height);
         }
+        const bitmapMs = performance.now() - captureStartedAt;
         try {
           const safeTimestamp = now > lastDetectTimestamp ? now : lastDetectTimestamp + 1;
           lastDetectTimestamp = safeTimestamp;
@@ -535,7 +627,74 @@ export function Spike() {
           const hands: readonly (readonly Point2D[])[] = detection.landmarks.map((hand) =>
             hand.map((pt) => ({ x: pt.x, y: pt.y })),
           );
-          recordDetection(elapsedMs, hands, mainHandle.delegate, actualWidth, actualHeight);
+          recordDetection(
+            elapsedMs,
+            bitmapMs,
+            captureStartedAt,
+            hands,
+            formatDelegateLabel(
+              mainHandle.delegate,
+              Boolean(mainHandle.fallbackReason) ||
+                (delegatePref === 'AUTO' && autoCpuSessionRef.current),
+            ),
+            actualWidth,
+            actualHeight,
+          );
+          const decision = evaluateGpuSlowGuard(mainGpuGuard, {
+            delegate: mainHandle.delegate,
+            detectMs: elapsedMs,
+            handCount: hands.length,
+          });
+          if (decision.shouldFallbackToCpu) {
+            const oldHandle = mainHandle;
+            mainHandle = undefined;
+            recovering = true;
+            busy = true;
+            autoCpuSessionRef.current = true;
+            oldHandle.model.close();
+            setFallbackReason(decision.reason);
+            setStatus({
+              tone: 'loading',
+              icon: '⏳',
+              text: 'Đang tối ưu sang CPU (WASM SIMD)…',
+            });
+            void createLandmarker({
+              origin: location.origin,
+              isModule: false,
+              numHands: maxHands,
+              delegatePreference: 'CPU',
+            })
+              .then((cpuHandle) => {
+                if (dead) {
+                  cpuHandle.model.close();
+                  return;
+                }
+                mainHandle = cpuHandle;
+                recovering = false;
+                busy = false;
+                const label = formatDelegateLabel('CPU', true);
+                lastDelegate = label;
+                setStatus({
+                  tone: 'ok',
+                  icon: '●',
+                  text:
+                    'Đang chạy: ' +
+                    getModeLabel(mode) +
+                    ' · ' +
+                    label +
+                    ' · ' +
+                    String(inputMaxSide) +
+                    'px · ' +
+                    String(maxHands) +
+                    ' tay',
+                });
+              })
+              .catch((err: unknown) => {
+                if (!dead) {
+                  failWithError('Lỗi chuyển dự phòng CPU luồng chính', err);
+                }
+              });
+          }
         } catch (err: unknown) {
           failWithError('Lỗi suy luận luồng chính', err);
         }
@@ -545,14 +704,28 @@ export function Spike() {
       if (worker) {
         busy = true;
         const activeWorker = worker;
+        const captureStartedAt = performance.now();
         createScaledBitmap(video, scaled.width, scaled.height)
           .then((frame) => {
-            if (dead || activeWorker !== worker) {
-              frame.close();
+            pendingBitmapMs = performance.now() - captureStartedAt;
+            let transferred = false;
+            try {
+              if (dead || recovering || activeWorker !== worker) {
+                busy = false;
+                return;
+              }
+              activeWorker.postMessage({ type: 'frame', frame, t: captureStartedAt }, [frame]);
+              transferred = true;
+            } catch (err: unknown) {
               busy = false;
-              return;
+              if (!dead) {
+                failWithError('Lỗi gửi khung ảnh sang Web Worker', err);
+              }
+            } finally {
+              if (!transferred) {
+                frame.close();
+              }
             }
-            activeWorker.postMessage({ type: 'frame', frame, t: now }, [frame]);
           })
           .catch((err: unknown) => {
             busy = false;
@@ -563,10 +736,13 @@ export function Spike() {
       }
     };
 
+    let loopStarted = false;
     const onDetectorReady = (delegate: string, reason?: string): void => {
       if (dead) {
         return;
       }
+      recovering = false;
+      busy = false;
       lastDelegate = delegate;
       setFallbackReason(reason);
       setIsSwitching(false);
@@ -587,8 +763,11 @@ export function Spike() {
           ' tay',
       });
       lastMetricsTick = performance.now();
-      scheduleVideoCallback();
-      loop();
+      if (!loopStarted) {
+        loopStarted = true;
+        scheduleVideoCallback();
+        loop();
+      }
     };
 
     const start = async (): Promise<void> => {
@@ -600,20 +779,14 @@ export function Spike() {
           unsupported.name = 'NotSupportedError';
           throw unsupported;
         }
-        isRequestingCameraRef.current = true;
-        let stream: MediaStream;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: 'user',
-              width: { ideal: CAMERA_IDEAL_WIDTH },
-              height: { ideal: CAMERA_IDEAL_HEIGHT },
-            },
-            audio: false,
-          });
-        } finally {
-          isRequestingCameraRef.current = false;
-        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: 'user',
+            width: { ideal: CAMERA_IDEAL_WIDTH },
+            height: { ideal: CAMERA_IDEAL_HEIGHT },
+          },
+          audio: false,
+        });
         if (dead) {
           stream.getTracks().forEach((track) => track.stop());
           return;
@@ -636,59 +809,134 @@ export function Spike() {
         setStatus({ tone: 'loading', icon: '⏳', text: 'Đang tải mô hình MediaPipe…' });
       }
 
+      const initialPref: DelegatePreference =
+        delegatePref === 'AUTO' && autoCpuSessionRef.current ? 'CPU' : delegatePref;
+      const initialAutoFallback = delegatePref === 'AUTO' && autoCpuSessionRef.current;
+
       if (mode === 'worker') {
-        worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
-        worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+        const launchWorker = (
+          pref: DelegatePreference,
+          isAutoFallback: boolean,
+          fallbackInfo?: string,
+        ): void => {
           if (dead) {
             return;
           }
-          const data = event.data;
-          if (data.type === 'error') {
+          const nextWorker = new Worker(new URL('./worker.ts', import.meta.url), {
+            type: 'module',
+          });
+          worker = nextWorker;
+
+          const respawnCpuWorker = async (reason: string): Promise<void> => {
+            if (dead || worker !== nextWorker) {
+              return;
+            }
+            recovering = true;
             busy = false;
-            failWithError('Lỗi Web Worker', {
-              name: data.errorName,
-              message: data.errorMessage,
+            autoCpuSessionRef.current = true;
+            worker = undefined;
+            setFallbackReason(reason);
+            setStatus({
+              tone: 'loading',
+              icon: '⏳',
+              text: 'Đang tối ưu sang CPU (WASM SIMD)…',
             });
-            return;
-          }
-          if (data.type === 'ready') {
-            onDetectorReady(data.delegate, data.fallbackReason);
-            return;
-          }
-          recordDetection(
-            data.ms,
-            data.landmarks,
-            data.delegate,
-            data.inputWidth,
-            data.inputHeight,
-          );
-        };
-        worker.onerror = (event: ErrorEvent) => {
-          busy = false;
-          failWithError('Lỗi Web Worker', {
-            name: 'WorkerError',
-            message: event.message || 'Không khởi chạy được Web Worker',
+            await disposeAndTerminateWorker(nextWorker);
+            if (dead) {
+              return;
+            }
+            launchWorker('CPU', true, reason);
+          };
+
+          nextWorker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+            if (dead || worker !== nextWorker) {
+              return;
+            }
+            const data = event.data;
+            if (data.type === 'disposed') {
+              return;
+            }
+            if (data.type === 'dropped') {
+              busy = false;
+              return;
+            }
+            if (data.type === 'request-cpu-fallback') {
+              void respawnCpuWorker(data.reason);
+              return;
+            }
+            if (data.type === 'error') {
+              busy = false;
+              if (pref !== 'CPU') {
+                void respawnCpuWorker(data.errorName + ': ' + data.errorMessage);
+                return;
+              }
+              failWithError('Lỗi Web Worker', {
+                name: data.errorName,
+                message: data.errorMessage,
+              });
+              return;
+            }
+            if (data.type === 'ready') {
+              const autoFlag = Boolean(data.autoFallback || isAutoFallback || data.fallbackReason);
+              onDetectorReady(
+                formatDelegateLabel(data.delegate, autoFlag),
+                fallbackInfo ?? data.fallbackReason,
+              );
+              return;
+            }
+            recordDetection(
+              data.detectMs,
+              pendingBitmapMs,
+              data.capturedAtMs,
+              data.landmarks,
+              formatDelegateLabel(data.delegate, data.autoFallback || isAutoFallback),
+              data.inputWidth,
+              data.inputHeight,
+            );
+          };
+          nextWorker.onerror = (event: ErrorEvent) => {
+            if (dead || worker !== nextWorker) {
+              return;
+            }
+            busy = false;
+            if (pref !== 'CPU') {
+              void respawnCpuWorker(event.message || 'Không khởi chạy được Web Worker');
+              return;
+            }
+            failWithError('Lỗi Web Worker', {
+              name: 'WorkerError',
+              message: event.message || 'Không khởi chạy được Web Worker',
+            });
+          };
+          nextWorker.postMessage({
+            type: 'init',
+            origin: location.origin,
+            numHands: maxHands,
+            delegatePreference: pref,
+            autoFallback: isAutoFallback,
           });
         };
-        worker.postMessage({
-          type: 'init',
-          origin: location.origin,
-          numHands: maxHands,
-          delegatePreference: delegatePref,
-        });
+
+        launchWorker(initialPref, initialAutoFallback);
       } else {
         const created = await createLandmarker({
           origin: location.origin,
           isModule: false,
           numHands: maxHands,
-          delegatePreference: delegatePref,
+          delegatePreference: initialPref,
         });
         if (dead) {
           created.model.close();
           return;
         }
         mainHandle = created;
-        onDetectorReady(created.delegate, created.fallbackReason);
+        onDetectorReady(
+          formatDelegateLabel(
+            created.delegate,
+            Boolean(created.fallbackReason) || initialAutoFallback,
+          ),
+          created.fallbackReason,
+        );
       }
     };
 
@@ -703,30 +951,22 @@ export function Spike() {
         stopImmediately('idle', '⏸', 'Đã tắt camera khi ẩn tab');
       }
     };
-    const handleWindowBlur = (): void => {
-      if (!isRequestingCameraRef.current) {
-        stopImmediately('idle', '⏸', 'Đã tắt camera khi rời cửa sổ');
-      }
-    };
     const handlePageHide = (): void => {
       stopImmediately('idle', '⏸', 'Đã tắt camera khi đóng trang');
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('pagehide', handlePageHide);
 
     return () => {
       dead = true;
       cancelAnimationFrame(rafId);
       cancelVideoCallback();
-      if (worker) {
-        worker.postMessage({ type: 'dispose' });
-        worker.terminate();
-      }
+      const oldWorker = worker;
+      worker = undefined;
+      void disposeAndTerminateWorker(oldWorker);
       mainHandle?.model.close();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('pagehide', handlePageHide);
     };
   }, [
@@ -820,7 +1060,10 @@ export function Spike() {
         <button
           type="button"
           aria-pressed={delegatePref === 'AUTO'}
-          onClick={() => setDelegatePref('AUTO')}
+          onClick={() => {
+            autoCpuSessionRef.current = false;
+            setDelegatePref('AUTO');
+          }}
         >
           <span aria-hidden="true">{delegatePref === 'AUTO' ? '✓ ' : ''}</span>
           Tự động (GPU)
@@ -832,6 +1075,25 @@ export function Spike() {
         >
           <span aria-hidden="true">{delegatePref === 'CPU' ? '✓ ' : ''}</span>
           Ép CPU
+        </button>
+        <button
+          type="button"
+          aria-pressed={delegatePref === 'GPU'}
+          onClick={() => {
+            autoCpuSessionRef.current = false;
+            setDelegatePref('GPU');
+          }}
+        >
+          <span aria-hidden="true">{delegatePref === 'GPU' ? '✓ ' : ''}</span>
+          Ép GPU
+        </button>
+        <button
+          type="button"
+          aria-pressed={inputMaxSide === INPUT_SIZE_COMPACT_PX}
+          onClick={() => setInputMaxSide(INPUT_SIZE_COMPACT_PX)}
+        >
+          <span aria-hidden="true">{inputMaxSide === INPUT_SIZE_COMPACT_PX ? '✓ ' : ''}</span>
+          192px (Tối ưu)
         </button>
         <button
           type="button"
@@ -884,10 +1146,24 @@ export function Spike() {
           <strong className="metric-value">{metrics.handHz.toFixed(1)} Hz</strong>
         </div>
         <div className="metric-card metric-wide">
-          <span className="metric-label">Xử lý (hiện tại / p50 / p95)</span>
+          <span className="metric-label">Tạo bitmap/scale bitmapMs (hiện tại / p50 / p95)</span>
+          <strong className="metric-value">
+            {metrics.bitmapCurrentMs.toFixed(1)} / {metrics.bitmapP50Ms.toFixed(1)} /{' '}
+            {metrics.bitmapP95Ms.toFixed(1)} ms
+          </strong>
+        </div>
+        <div className="metric-card metric-wide">
+          <span className="metric-label">Suy luận detectMs (hiện tại / p50 / p95)</span>
           <strong className="metric-value">
             {metrics.currentMs.toFixed(1)} / {metrics.p50Ms.toFixed(1)} / {metrics.p95Ms.toFixed(1)}{' '}
             ms
+          </strong>
+        </div>
+        <div className="metric-card metric-wide">
+          <span className="metric-label">Tổng vòng lặp (hiện tại / p50 / p95)</span>
+          <strong className="metric-value">
+            {metrics.loopCurrentMs.toFixed(1)} / {metrics.loopP50Ms.toFixed(1)} /{' '}
+            {metrics.loopP95Ms.toFixed(1)} ms
           </strong>
         </div>
         <div className="metric-card metric-wide">

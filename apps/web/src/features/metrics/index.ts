@@ -12,9 +12,17 @@ export interface MetricsSnapshot {
   readonly currentMs: number;
   readonly p50Ms: number;
   readonly p95Ms: number;
+  readonly bitmapCurrentMs: number;
+  readonly bitmapP50Ms: number;
+  readonly bitmapP95Ms: number;
+  readonly loopCurrentMs: number;
+  readonly loopP50Ms: number;
+  readonly loopP95Ms: number;
   readonly twoHandHz: number;
   readonly twoHandP50Ms: number;
   readonly twoHandP95Ms: number;
+  readonly twoHandLoopP50Ms: number;
+  readonly twoHandLoopP95Ms: number;
   readonly twoHandSamples: number;
   readonly delegate: string;
   readonly inputWidth: number;
@@ -31,9 +39,17 @@ export function createEmptyMetrics(modeLabel: RunModeLabel, maxHands: 1 | 2): Me
     currentMs: 0,
     p50Ms: 0,
     p95Ms: 0,
+    bitmapCurrentMs: 0,
+    bitmapP50Ms: 0,
+    bitmapP95Ms: 0,
+    loopCurrentMs: 0,
+    loopP50Ms: 0,
+    loopP95Ms: 0,
     twoHandHz: 0,
     twoHandP50Ms: 0,
     twoHandP95Ms: 0,
+    twoHandLoopP50Ms: 0,
+    twoHandLoopP95Ms: 0,
     twoHandSamples: 0,
     delegate: '—',
     inputWidth: 0,
@@ -63,10 +79,14 @@ export function formatTwoHandSummary(snapshot: MetricsSnapshot): string {
   }
   return (
     snapshot.twoHandHz.toFixed(1) +
-    ' Hz · p50 ' +
+    ' Hz · detect p50 ' +
     snapshot.twoHandP50Ms.toFixed(1) +
     ' / p95 ' +
     snapshot.twoHandP95Ms.toFixed(1) +
+    ' ms · vòng p50 ' +
+    snapshot.twoHandLoopP50Ms.toFixed(1) +
+    ' / p95 ' +
+    snapshot.twoHandLoopP95Ms.toFixed(1) +
     ' ms (' +
     String(snapshot.twoHandSamples) +
     ' mẫu)'
@@ -78,12 +98,26 @@ export function formatMetrics(snapshot: MetricsSnapshot): string {
   return [
     'Vẽ màn hình: ' + snapshot.rafFps.toFixed(0) + ' rAF FPS',
     'Nhận tay: ' + snapshot.handHz.toFixed(1) + ' Hz',
-    'Xử lý: ' +
+    'bitmapMs: ' +
+      snapshot.bitmapCurrentMs.toFixed(1) +
+      ' / p50 ' +
+      snapshot.bitmapP50Ms.toFixed(1) +
+      ' / p95 ' +
+      snapshot.bitmapP95Ms.toFixed(1) +
+      ' ms',
+    'detectMs: ' +
       snapshot.currentMs.toFixed(1) +
       ' / p50 ' +
       snapshot.p50Ms.toFixed(1) +
       ' / p95 ' +
       snapshot.p95Ms.toFixed(1) +
+      ' ms',
+    'Tổng vòng lặp: ' +
+      snapshot.loopCurrentMs.toFixed(1) +
+      ' / p50 ' +
+      snapshot.loopP50Ms.toFixed(1) +
+      ' / p95 ' +
+      snapshot.loopP95Ms.toFixed(1) +
       ' ms',
     '2 tay: ' + formatTwoHandSummary(snapshot),
     'Delegate: ' + snapshot.delegate,
@@ -98,6 +132,7 @@ export function formatMetricsReport(
   userAgent: string,
   fallbackReason?: string,
 ): string {
+  const overheadMs = Math.max(0, snapshot.loopP50Ms - snapshot.p50Ms);
   const lines = [
     '=== BÁO CÁO ĐO MỐC 0 · JLD ===',
     'Chế độ chạy: ' + snapshot.modeLabel,
@@ -108,12 +143,27 @@ export function formatMetricsReport(
     'Đầu vào MediaPipe: ' + formatInputDimensions(snapshot.inputWidth, snapshot.inputHeight),
     'Vẽ màn hình (rAF FPS): ' + snapshot.rafFps.toFixed(0),
     'Nhận tay hiện tại (Hz): ' + snapshot.handHz.toFixed(1),
-    'Xử lý hiện tại (ms): ' +
+    'Tạo khung bitmap/scale bitmapMs (ms): hiện tại ' +
+      snapshot.bitmapCurrentMs.toFixed(1) +
+      ' | p50 ' +
+      snapshot.bitmapP50Ms.toFixed(1) +
+      ' | p95 ' +
+      snapshot.bitmapP95Ms.toFixed(1),
+    'Suy luận detectMs (ms): hiện tại ' +
       snapshot.currentMs.toFixed(1) +
       ' | p50 ' +
       snapshot.p50Ms.toFixed(1) +
       ' | p95 ' +
       snapshot.p95Ms.toFixed(1),
+    'Tổng vòng lặp end-to-end (ms): hiện tại ' +
+      snapshot.loopCurrentMs.toFixed(1) +
+      ' | p50 ' +
+      snapshot.loopP50Ms.toFixed(1) +
+      ' | p95 ' +
+      snapshot.loopP95Ms.toFixed(1) +
+      ' (overhead ' +
+      overheadMs.toFixed(1) +
+      ' ms)',
     'Số đo riêng lúc thấy 2 tay: ' + formatTwoHandSummary(snapshot),
     'Số tay thấy lúc copy: ' + String(snapshot.detectedHands),
     'User-Agent: ' + userAgent,

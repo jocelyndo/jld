@@ -16,6 +16,9 @@
   --warn-bg: #33270d;
   --error: #fb7185;
   --error-bg: #3b151a;
+  --vertex-text: #f8fafc;
+  --vertex-halo: rgba(14, 19, 32, 0.86);
+  --vertex-ring: #38bdf8;
   --s1: 4px;
   --s2: 8px;
   --s3: 16px;
@@ -42,6 +45,9 @@
     --warn-bg: #fef3c7;
     --error: #b42318;
     --error-bg: #fee4e2;
+    --vertex-text: #0f172a;
+    --vertex-halo: rgba(255, 255, 255, 0.94);
+    --vertex-ring: #0284c7;
   }
 }
 
@@ -63,6 +69,9 @@
   --warn-bg: #33270d;
   --error: #fb7185;
   --error-bg: #3b151a;
+  --vertex-text: #f8fafc;
+  --vertex-halo: rgba(14, 19, 32, 0.86);
+  --vertex-ring: #38bdf8;
 }
 
 :root[data-theme='light'] {
@@ -83,6 +92,9 @@
   --warn-bg: #fef3c7;
   --error: #b42318;
   --error-bg: #fee4e2;
+  --vertex-text: #0f172a;
+  --vertex-halo: rgba(255, 255, 255, 0.94);
+  --vertex-ring: #0284c7;
 }
 
 *,
@@ -207,6 +219,38 @@ body {
   pointer-events: none;
 }
 
+.vertex-labels-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.vertex-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1.5px solid var(--vertex-ring);
+  background: var(--vertex-halo);
+  color: var(--vertex-text);
+  font:
+    700 0.76rem / 1 'Be Vietnam Pro',
+    system-ui,
+    sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  will-change: transform, opacity;
+  contain: layout style;
+  pointer-events: none;
+}
+
 .floating-top-bar {
   position: absolute;
   top: 10px;
@@ -245,6 +289,27 @@ body {
   backdrop-filter: blur(10px);
   font-size: 0.82rem;
   font-variant-numeric: tabular-nums;
+}
+
+.view-snap-pill {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1.5px solid var(--ok);
+  background: var(--glass-bg);
+  color: var(--text);
+  backdrop-filter: blur(10px);
+  font-size: 0.84rem;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 5;
 }
 
 .color-legend-bar {
@@ -515,6 +580,10 @@ button.btn-danger {
   }
   .color-legend-bar {
     bottom: 112px;
+  }
+  .view-snap-pill {
+    top: 108px;
+    font-size: 0.78rem;
   }
   .legend-pill {
     font-size: 0.72rem;

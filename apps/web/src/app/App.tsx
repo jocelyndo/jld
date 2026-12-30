@@ -1,22 +1,30 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BRAKE_HOLD_MS,
   createGestureState,
+  POINT_DWELL_MS,
   step,
   type ActionLock,
   type Command,
   type GestureMachineState,
   type HandFrame,
   type HoloGestureKind,
+  type InteractionMode,
   type PoseKind,
   type ScreenPoint,
 } from '@jld/gesture-engine';
 import {
   computeScaledSize,
+  createGpuSlowGuardState,
   createLandmarker,
+  disposeAndTerminateWorker,
+  evaluateGpuSlowGuard,
   extractErrorParts,
-  HAND_CONNECTIONS,
-  INPUT_SIZE_FAST_PX,
+  formatDelegateLabel,
+  hasHudMetricsChanged,
+  WORKER_INPUT_WIDTH_PX,
+  type DelegatePreference,
   type LandmarkerHandle,
 } from '../features/hand-input/landmarker';
 import { Spike } from '../features/hand-input/Spike';
@@ -24,29 +32,18 @@ import type { WorkerPoint3D, WorkerResponse } from '../features/hand-input/worke
 import { bindPointerInput } from '../features/pointer-input';
 import {
   createHoloScene,
+  type HandSampleInput,
   type HoloSceneViewport,
   type SceneSnapshot,
   type ShapeKind,
 } from '../features/viewport-3d';
+import { resolveLegendKey, type LegendColorKey } from '../features/viewport-3d/hand-layout';
 
 type AppTab = 'stage' | 'spike';
 type ArVisualMode = 'off' | 'camera' | 'cutout';
 type TrackerRuntime = 'main' | 'worker';
 type BannerTone = 'idle' | 'loading' | 'active' | 'error';
 type TactileCue = 'grab' | 'release' | 'flick' | 'brake';
-type LegendColorKey = 'point' | 'pinch' | 'zoom' | 'brake' | 'none';
-
-interface DrawnHand {
-  readonly landmarks: readonly WorkerPoint3D[];
-  readonly pose: PoseKind;
-}
-
-interface HandMotionBuffer {
-  prev: readonly DrawnHand[];
-  curr: readonly DrawnHand[];
-  prevMs: number;
-  currMs: number;
-}
 
 interface RippleRing {
   readonly x: number;
@@ -56,13 +53,16 @@ interface RippleRing {
 }
 
 interface OverlayTelemetry {
-  motion: HandMotionBuffer;
   pointer: ScreenPoint | null;
   gestureKind: HoloGestureKind;
   activeColorKey: LegendColorKey;
-  hoveredLabel: string | null;
+  activeTargetId: string | null;
+  hoveredId: string | null;
   dwellProgress: number;
   dwellTargetId: string | null;
+  dwellSinceMs: number | null;
+  stillSinceMs: number | null;
+  brakeLatched: boolean;
   ripples: RippleRing[];
 }
 
@@ -70,30 +70,29 @@ interface HudMetrics {
   readonly renderFps: number;
   readonly handHz: number;
   readonly detectMs: number;
+  readonly loopMs: number;
   readonly delegate: string;
 }
 
 const CAMERA_IDEAL_WIDTH = 640;
 const CAMERA_IDEAL_HEIGHT = 480;
 const HUD_REFRESH_MS = 400;
+const HUD_MAX_DPR = 1.5;
+const VIEW_SNAP_BADGE_MS = 1200;
 const RIPPLE_DURATION_MS = 340;
-const MAX_LEAD_SEC = 0.012;
-const LEAD_GAIN = 0.45;
-const MIN_LEAD_DELTA = 0.004;
+const HUD_SLOW_SPEED_THRESHOLD = 0.25;
 const ZOOM_IN_STEP = 1.18;
 const ZOOM_OUT_STEP = 0.85;
+const RUNTIME_SWITCH_RELEASE_SPEED_RAD_S = 100;
+const LINE_DASH_EMPTY: number[] = [];
+const LINE_DASH_CARRY: number[] = [5, 4];
+const LINE_DASH_FOCUS: number[] = [4, 5];
 
-const PALM_RING_INDICES: readonly number[] = [0, 5, 9, 13, 17];
-const THUMB_TIP_IDX = 4;
-const INDEX_TIP_IDX = 8;
-
-// Bảng 4 màu cố định khớp tuyệt đối giữa bàn tay Holo và thanh chú thích trên màn hình
+// Bảng 4 màu cố định khớp tuyệt đối giữa bàn tay 3D và thanh chú thích trên màn hình
 const COLOR_POINT_CYAN = '#38BDF8';
 const COLOR_PINCH_PURPLE = '#A855F7';
 const COLOR_ZOOM_EMERALD = '#34D399';
 const COLOR_BRAKE_RED = '#FB7185';
-const COLOR_NEUTRAL = '#94A3B8';
-const COLOR_HALO = 'rgba(14, 19, 32, 0.78)';
 
 const SHAPE_BUTTONS: readonly {
   readonly kind: ShapeKind;
@@ -126,6 +125,12 @@ const LOCK_OPTIONS: readonly { readonly id: ActionLock; readonly label: string }
   { id: 'zoom', label: '🟢 Chỉ Zoom' },
 ];
 
+const DELEGATE_OPTIONS: readonly { readonly id: DelegatePreference; readonly label: string }[] = [
+  { id: 'AUTO', label: 'Tự động' },
+  { id: 'CPU', label: 'CPU (WASM)' },
+  { id: 'GPU', label: 'GPU' },
+];
+
 function computeCoverRect(
   videoWidth: number,
   videoHeight: number,
@@ -151,100 +156,6 @@ function computeCoverRect(
   };
 }
 
-function resolveHandColor(pose: PoseKind, isTwoHandZoom: boolean, actionLock: ActionLock): string {
-  if (isTwoHandZoom) {
-    return COLOR_ZOOM_EMERALD;
-  }
-  if (pose === 'point') {
-    return COLOR_POINT_CYAN;
-  }
-  if (pose === 'pinch') {
-    return actionLock === 'auto' || actionLock === 'rotate' ? COLOR_PINCH_PURPLE : COLOR_NEUTRAL;
-  }
-  if (pose === 'open') {
-    return COLOR_BRAKE_RED;
-  }
-  return COLOR_NEUTRAL;
-}
-
-function resolveLegendKey(
-  gestureKind: HoloGestureKind,
-  primaryPose: PoseKind,
-  actionLock: ActionLock,
-): LegendColorKey {
-  if (gestureKind === 'two_hand_zoom') {
-    return 'zoom';
-  }
-  if (
-    gestureKind === 'hover' ||
-    gestureKind === 'dwell' ||
-    gestureKind === 'point_carry' ||
-    gestureKind === 'flick'
-  ) {
-    return 'point';
-  }
-  if (gestureKind === 'pinch_rotate') {
-    return 'pinch';
-  }
-  if (gestureKind === 'brake' || primaryPose === 'open') {
-    return 'brake';
-  }
-  if (primaryPose === 'point') {
-    return 'point';
-  }
-  if (primaryPose === 'pinch') {
-    return actionLock === 'auto' || actionLock === 'rotate' ? 'pinch' : 'none';
-  }
-  return 'none';
-}
-
-function extrapolateHands(
-  motion: HandMotionBuffer,
-  nowMs: number,
-  reducedMotion: boolean,
-): readonly DrawnHand[] {
-  const { prev, curr, prevMs, currMs } = motion;
-  if (
-    reducedMotion ||
-    curr.length === 0 ||
-    prev.length !== curr.length ||
-    currMs <= prevMs ||
-    nowMs <= currMs
-  ) {
-    return curr;
-  }
-  const dt = (currMs - prevMs) / 1000;
-  if (dt <= 0.005 || dt > 0.2) {
-    return curr;
-  }
-  const lead = Math.min(MAX_LEAD_SEC, (nowMs - currMs) / 1000) * LEAD_GAIN;
-  if (lead <= 0) {
-    return curr;
-  }
-  const factor = lead / dt;
-  return curr.map((hand, hIdx) => {
-    const oldHand = prev[hIdx];
-    if (!oldHand || oldHand.landmarks.length !== hand.landmarks.length) {
-      return hand;
-    }
-    return {
-      pose: hand.pose,
-      landmarks: hand.landmarks.map((pt, pIdx) => {
-        const oldPt = oldHand.landmarks[pIdx];
-        if (!oldPt) {
-          return pt;
-        }
-        const dx = pt.x - oldPt.x;
-        const dy = pt.y - oldPt.y;
-        if (Math.hypot(dx, dy) < MIN_LEAD_DELTA) {
-          return pt;
-        }
-        return { x: pt.x + dx * factor, y: pt.y + dy * factor, z: pt.z };
-      }),
-    };
-  });
-}
-
 function HoloStage({ dark }: { readonly dark: boolean }) {
   const stageRootRef = useRef<HTMLDivElement>(null);
   const viewportHostRef = useRef<HTMLDivElement>(null);
@@ -255,21 +166,29 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   const scaleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const supportsResizeBitmapRef = useRef<boolean>(true);
-  const isRequestingCameraRef = useRef<boolean>(false);
+  const autoCpuSessionRef = useRef<boolean>(false);
   const overlayRef = useRef<OverlayTelemetry>({
-    motion: { prev: [], curr: [], prevMs: 0, currMs: 0 },
     pointer: null,
     gestureKind: 'idle',
     activeColorKey: 'none',
-    hoveredLabel: null,
+    activeTargetId: null,
+    hoveredId: null,
     dwellProgress: 0,
     dwellTargetId: null,
+    dwellSinceMs: null,
+    stillSinceMs: null,
+    brakeLatched: false,
     ripples: [],
   });
+  const snapTimerRef = useRef<number | null>(null);
+  const lastSnapKeyRef = useRef<string | null>(null);
 
   const [arMode, setArMode] = useState<ArVisualMode>('off');
   const [runtime, setRuntime] = useState<TrackerRuntime>('worker');
+  const [delegatePref, setDelegatePref] = useState<DelegatePreference>('AUTO');
+  const [interactionMode, setInteractionMode] = useState<InteractionMode>('direct');
   const [actionLock, setActionLock] = useState<ActionLock>('auto');
+  const [snapBadge, setSnapBadge] = useState<string | null>(null);
   const [soundOn, setSoundOn] = useState(true);
   const [vertexLabelsOn, setVertexLabelsOn] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -294,6 +213,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     renderFps: 0,
     handHz: 0,
     detectMs: 0,
+    loopMs: 0,
     delegate: '—',
   });
 
@@ -301,10 +221,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   soundOnRef.current = soundOn;
   const actionLockRef = useRef<ActionLock>(actionLock);
   actionLockRef.current = actionLock;
+  const interactionModeRef = useRef<InteractionMode>(interactionMode);
+  interactionModeRef.current = interactionMode;
   const lastLegendRef = useRef<LegendColorKey>('none');
 
   const cameraActive = arMode !== 'off';
   const showCameraFeed = arMode === 'camera';
+  const cameraActiveRef = useRef(cameraActive);
+  cameraActiveRef.current = cameraActive;
 
   const playTactileSound = useCallback((cue: TactileCue): void => {
     if (!soundOnRef.current || typeof AudioContext === 'undefined') {
@@ -369,16 +293,21 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
 
   const clearOverlayCanvas = useCallback((): void => {
     overlayRef.current = {
-      motion: { prev: [], curr: [], prevMs: 0, currMs: 0 },
       pointer: null,
       gestureKind: 'idle',
       activeColorKey: 'none',
-      hoveredLabel: null,
+      activeTargetId: null,
+      hoveredId: null,
       dwellProgress: 0,
       dwellTargetId: null,
+      dwellSinceMs: null,
+      stillSinceMs: null,
+      brakeLatched: false,
       ripples: [],
     };
+    sceneRef.current?.setHandFrame(null);
     sceneRef.current?.setPointerHint(null);
+    sceneRef.current?.setRotationSession(null);
     const canvas = hudCanvasRef.current;
     if (!canvas) {
       return;
@@ -466,9 +395,39 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     if (!host) {
       return;
     }
-    const holoScene = createHoloScene(host, dark ? 'dark' : 'light', (snap) => {
-      setSceneSnapshot(snap);
-    });
+    const holoScene = createHoloScene(
+      host,
+      dark ? 'dark' : 'light',
+      (snap) => {
+        setSceneSnapshot(snap);
+      },
+      (snapEvent) => {
+        if (!snapEvent) {
+          if (lastSnapKeyRef.current !== null) {
+            lastSnapKeyRef.current = null;
+            if (snapTimerRef.current !== null) {
+              window.clearTimeout(snapTimerRef.current);
+              snapTimerRef.current = null;
+            }
+            setSnapBadge(null);
+          }
+          return;
+        }
+        const nextKey = snapEvent.shapeId + ':' + snapEvent.presetId;
+        if (nextKey === lastSnapKeyRef.current) {
+          return;
+        }
+        lastSnapKeyRef.current = nextKey;
+        setSnapBadge(snapEvent.presetLabel);
+        if (snapTimerRef.current !== null) {
+          window.clearTimeout(snapTimerRef.current);
+        }
+        snapTimerRef.current = window.setTimeout(() => {
+          snapTimerRef.current = null;
+          setSnapBadge(null);
+        }, VIEW_SNAP_BADGE_MS);
+      },
+    );
     sceneRef.current = holoScene;
     setSceneSnapshot(holoScene.getSnapshot());
 
@@ -478,11 +437,21 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     });
 
     const fpsTimer = window.setInterval(() => {
+      if (cameraActiveRef.current) {
+        return;
+      }
       const m = holoScene.getMetrics();
-      setMetrics((prev) => ({ ...prev, renderFps: m.fps }));
+      setMetrics((prev) => {
+        const next: HudMetrics = { ...prev, renderFps: m.fps };
+        return hasHudMetricsChanged(prev, next) ? next : prev;
+      });
     }, HUD_REFRESH_MS);
 
     return () => {
+      if (snapTimerRef.current !== null) {
+        window.clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
       window.clearInterval(fpsTimer);
       unbindPointer();
       holoScene.dispose();
@@ -496,6 +465,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
 
   useEffect(() => {
     sceneRef.current?.setStudioFloorVisible(arMode !== 'camera');
+    sceneRef.current?.setArCameraMode(arMode === 'camera');
   }, [arMode]);
 
   useEffect(() => {
@@ -518,7 +488,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     }
 
     let dead = false;
-    let busy = false;
+    let inFlight = false;
+    let recovering = false;
     let vfcId: number | null = null;
     let videoFrameSeq = 0;
     let lastProcessedSeq = -1;
@@ -527,15 +498,49 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     let lastProcessedTimestamp = -1;
     let detectCount = 0;
     let lastDetectMs = 0;
+    let lastLoopMs = 0;
     let lastDelegate = 'Đang khởi tạo…';
     let lastHudTick = performance.now();
+    let hudDirty = false;
+    let hudCtx: CanvasRenderingContext2D | null = null;
+    let hudCtxCanvas: HTMLCanvasElement | null = null;
+    let hudWidth = Math.max(1, hudCanvasRef.current?.clientWidth ?? 1);
+    let hudHeight = Math.max(1, hudCanvasRef.current?.clientHeight ?? 1);
     let worker: Worker | undefined;
     let mainHandle: LandmarkerHandle | undefined;
+    const mainGpuGuard = createGpuSlowGuardState();
     let gestureState: GestureMachineState = createGestureState('explore', true);
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const hudResizeObserver = new ResizeObserver(() => {
+      const canvas = hudCanvasRef.current;
+      if (canvas) {
+        hudWidth = Math.max(1, canvas.clientWidth);
+        hudHeight = Math.max(1, canvas.clientHeight);
+      }
+    });
+    if (hudCanvasRef.current) {
+      hudResizeObserver.observe(hudCanvasRef.current);
+    }
+
+    const getHudCtx = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null => {
+      if (hudCtxCanvas !== canvas) {
+        hudCtxCanvas = canvas;
+        hudCtx = canvas.getContext('2d');
+      }
+      return hudCtx;
+    };
 
     const alreadyLive =
       streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false;
+    if (alreadyLive) {
+      clearOverlayCanvas();
+      sceneRef.current?.applyCommand({
+        kind: 'release',
+        releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
+      });
+      lastLegendRef.current = 'none';
+      setActiveLegend('none');
+    }
     setBanner({
       tone: 'loading',
       icon: '⏳',
@@ -599,6 +604,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       }
       const surface = ensureScaleCanvas(width, height);
       if (surface) {
+        surface.ctx.imageSmoothingQuality = 'low';
         surface.ctx.drawImage(video, 0, 0, width, height);
         return createImageBitmap(surface.canvas);
       }
@@ -609,17 +615,18 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       rawLandmarks: readonly (readonly WorkerPoint3D[])[],
       rawHandednesses: readonly ('Left' | 'Right')[],
       elapsedMs: number,
+      loopMs: number,
       delegate: string,
       nowMs: number,
     ): void => {
       detectCount += 1;
       lastDetectMs = elapsedMs;
+      lastLoopMs = loopMs;
       lastDelegate = delegate;
 
       const videoEl = videoRef.current;
-      const stageEl = viewportHostRef.current;
-      const stageW = Math.max(1, stageEl?.clientWidth ?? 1);
-      const stageH = Math.max(1, stageEl?.clientHeight ?? 1);
+      const stageW = hudWidth;
+      const stageH = hudHeight;
       const cover = computeCoverRect(
         videoEl?.videoWidth ?? 640,
         videoEl?.videoHeight ?? 480,
@@ -662,6 +669,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         targets,
         activeObjectId,
         actionLock: lock,
+        interactionMode: interactionModeRef.current,
       };
 
       const out = step(gestureState, frame);
@@ -671,10 +679,11 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         dispatchCommand(cmd);
       }
 
-      const updatedSnap = currentScene?.getSnapshot();
       const hoveredId = gestureState.internal?.hoveredId ?? null;
-      const hoveredLabel = updatedSnap?.shapes.find((s) => s.id === hoveredId)?.label ?? null;
       const gestureKind: HoloGestureKind = gestureState.internal?.gestureKind ?? 'idle';
+      const activeTargetId = gestureState.activeTargetId ?? gestureState.internal?.targetId ?? null;
+
+      currentScene?.setRotationSession(gestureKind === 'pinch_rotate' ? activeTargetId : null);
 
       const pointerFilter = gestureState.internal?.pointer ?? null;
       const pointerPt: ScreenPoint | null =
@@ -685,38 +694,60 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
 
       const tracks = gestureState.internal?.tracks;
       const primaryKey = gestureState.internal?.primaryHandedness ?? null;
-      const drawnHands: DrawnHand[] = viewportHands.map((h) => {
+      const handSamples: HandSampleInput[] = viewportHands.map((h) => {
         const directPose = tracks?.[h.handedness]?.confirmed;
         const fallbackPose =
           viewportHands.length === 1 && primaryKey ? tracks?.[primaryKey]?.confirmed : undefined;
+        const wrist = h.landmarks[0];
+        const middleMcp = h.landmarks[9];
+        const palmScale =
+          wrist && middleMcp
+            ? Math.max(
+                0.04,
+                Math.hypot(middleMcp.x - wrist.x, (middleMcp.y - wrist.y) / aspectRatio),
+              )
+            : 0.12;
         return {
+          handedness: h.handedness,
           landmarks: h.landmarks,
           pose: directPose ?? fallbackPose ?? 'none',
+          palmScale,
         };
       });
 
-      const primaryPose: PoseKind = drawnHands[0]?.pose ?? 'none';
-      const legendKey = resolveLegendKey(gestureKind, primaryPose, lock);
+      const pinchLockout = gestureState.lockout ?? gestureState.internal?.lockout ?? false;
+      currentScene?.setHandFrame(
+        handSamples.length > 0
+          ? {
+              hands: handSamples,
+              captureTimestampMs: nowMs,
+              isTwoHandZoom: gestureKind === 'two_hand_zoom',
+              actionLock: lock,
+              gestureKind,
+              aspectRatio,
+              lockout: pinchLockout,
+            }
+          : null,
+      );
+
+      const primaryPose: PoseKind = handSamples[0]?.pose ?? 'none';
+      const legendKey = resolveLegendKey(gestureKind, primaryPose, lock, pinchLockout);
       const dwellProgress =
         gestureState.dwellProgress ?? gestureState.internal?.dwellProgress ?? 0;
       const dwellTargetId =
         gestureState.dwellTargetId ?? gestureState.internal?.dwellTargetId ?? null;
 
-      overlayRef.current = {
-        ...overlayRef.current,
-        motion: {
-          prev: overlayRef.current.motion.curr,
-          curr: drawnHands,
-          prevMs: overlayRef.current.motion.currMs,
-          currMs: performance.now(),
-        },
-        pointer: pointerPt,
-        gestureKind,
-        activeColorKey: legendKey,
-        hoveredLabel,
-        dwellProgress,
-        dwellTargetId,
-      };
+      const ov = overlayRef.current;
+      ov.pointer = pointerPt;
+      ov.gestureKind = gestureKind;
+      ov.activeColorKey = legendKey;
+      ov.activeTargetId = activeTargetId;
+      ov.hoveredId = hoveredId;
+      ov.dwellProgress = dwellProgress;
+      ov.dwellTargetId = dwellTargetId;
+      ov.dwellSinceMs = gestureState.internal?.dwellSinceMs ?? null;
+      ov.stillSinceMs = gestureState.internal?.stillSinceMs ?? null;
+      ov.brakeLatched = gestureState.internal?.brakeLatched ?? false;
 
       if (legendKey !== lastLegendRef.current) {
         lastLegendRef.current = legendKey;
@@ -729,38 +760,104 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       if (!canvas) {
         return;
       }
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const stageW = Math.max(1, canvas.clientWidth);
-      const stageH = Math.max(1, canvas.clientHeight);
+      const dpr = Math.min(window.devicePixelRatio || 1, HUD_MAX_DPR);
+      const stageW = hudWidth;
+      const stageH = hudHeight;
       const targetW = Math.round(stageW * dpr);
       const targetH = Math.round(stageH * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
+        hudDirty = true;
       }
-      const ctx = canvas.getContext('2d');
+
+      const ov = overlayRef.current;
+      const {
+        pointer,
+        gestureKind,
+        activeTargetId,
+        hoveredId,
+        dwellProgress,
+        dwellTargetId,
+        dwellSinceMs,
+        stillSinceMs,
+        brakeLatched,
+        ripples,
+      } = ov;
+
+      // Nén mảng ripples tại chỗ (Zero-GC trong rAF).
+      if (ripples.length > 0) {
+        let writeIdx = 0;
+        for (let i = 0; i < ripples.length; i += 1) {
+          const r = ripples[i];
+          if (r && !reducedMotion && nowMs - r.bornMs < RIPPLE_DURATION_MS) {
+            ripples[writeIdx] = r;
+            writeIdx += 1;
+          }
+        }
+        ripples.length = writeIdx;
+      }
+
+      const telemetry = sceneRef.current?.getHandTelemetry();
+      const handCount = telemetry?.count ?? 0;
+      const pinchCenters = telemetry?.pinchCenters ?? [];
+      const leftPinch = pinchCenters[0];
+      const rightPinch = pinchCenters[1];
+      const primaryAnchor = telemetry?.primaryPointer ?? pointer;
+
+      const hasTwoHandLine =
+        gestureKind === 'two_hand_zoom' && leftPinch !== undefined && rightPinch !== undefined;
+      const hasCarryLine = gestureKind === 'point_carry' && primaryAnchor !== null;
+      const hasFocusLine =
+        interactionModeRef.current === 'focus' &&
+        gestureKind === 'pinch_rotate' &&
+        activeTargetId !== null &&
+        handCount > 0;
+      const isSlow = (telemetry?.primarySpeed ?? 0) <= HUD_SLOW_SPEED_THRESHOLD;
+      const hasDwellRing =
+        isSlow &&
+        primaryAnchor !== null &&
+        dwellTargetId !== null &&
+        (gestureKind === 'dwell' || dwellProgress > 0.02);
+      const hasBrakeCandidate =
+        isSlow && primaryAnchor !== null && !hasDwellRing && telemetry?.primaryPose === 'open';
+
+      const needDraw =
+        ripples.length > 0 ||
+        hasTwoHandLine ||
+        hasCarryLine ||
+        hasFocusLine ||
+        hasDwellRing ||
+        hasBrakeCandidate;
+
+      if (!needDraw) {
+        if (hudDirty) {
+          const clearCtx = getHudCtx(canvas);
+          if (clearCtx) {
+            clearCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            clearCtx.clearRect(0, 0, stageW, stageH);
+          }
+          hudDirty = false;
+        }
+        return;
+      }
+
+      const ctx = getHudCtx(canvas);
       if (!ctx) {
         return;
       }
+      hudDirty = true;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, stageW, stageH);
 
-      const { motion, pointer, gestureKind, hoveredLabel, dwellProgress, dwellTargetId, ripples } =
-        overlayRef.current;
-      const hands = extrapolateHands(motion, nowMs, reducedMotion);
-      const isTwoHandZoom = gestureKind === 'two_hand_zoom';
-      const lock = actionLockRef.current;
-      const pinchCenters: ScreenPoint[] = [];
       const activeCenter = sceneRef.current?.getActiveScreenCenter() ?? null;
 
-      const aliveRipples: RippleRing[] = [];
-      for (const r of ripples) {
-        const age = nowMs - r.bornMs;
-        if (age >= RIPPLE_DURATION_MS || reducedMotion) {
+      for (let i = 0; i < ripples.length; i += 1) {
+        const r = ripples[i];
+        if (!r) {
           continue;
         }
-        aliveRipples.push(r);
-        const t = age / RIPPLE_DURATION_MS;
+        const t = (nowMs - r.bornMs) / RIPPLE_DURATION_MS;
         ctx.beginPath();
         ctx.arc(r.x * stageW, r.y * stageH, 14 + t * 38, 0, Math.PI * 2);
         ctx.strokeStyle = r.color;
@@ -769,210 +866,107 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.stroke();
         ctx.globalAlpha = 1;
       }
-      overlayRef.current.ripples = aliveRipples;
 
-      for (let hIdx = 0; hIdx < hands.length; hIdx += 1) {
-        const hand = hands[hIdx];
-        if (!hand) {
-          continue;
-        }
-        const pts = hand.landmarks;
-        const strokeColor = resolveHandColor(hand.pose, isTwoHandZoom, lock);
-
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-
-        ctx.beginPath();
-        let started = false;
-        let palmX = 0;
-        let palmY = 0;
-        let palmCount = 0;
-        for (const idx of PALM_RING_INDICES) {
-          const pt = pts[idx];
-          if (!pt) {
-            continue;
-          }
-          const sx = pt.x * stageW;
-          const sy = pt.y * stageH;
-          palmX += sx;
-          palmY += sy;
-          palmCount += 1;
-          if (!started) {
-            ctx.moveTo(sx, sy);
-            started = true;
-          } else {
-            ctx.lineTo(sx, sy);
-          }
-        }
-        if (started) {
-          ctx.closePath();
-          ctx.fillStyle = strokeColor;
-          ctx.globalAlpha = 0.16;
-          ctx.fill();
-          ctx.globalAlpha = 1;
-        }
-
-        for (const pair of HAND_CONNECTIONS) {
-          const a = pts[pair[0]];
-          const b = pts[pair[1]];
-          if (!a || !b) {
-            continue;
-          }
-          const x1 = a.x * stageW;
-          const y1 = a.y * stageH;
-          const x2 = b.x * stageW;
-          const y2 = b.y * stageH;
-
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.strokeStyle = COLOR_HALO;
-          ctx.lineWidth = 4.2;
-          ctx.stroke();
-
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = 2.4;
-          ctx.stroke();
-        }
-
-        // Vòng nhận diện trực quan ngay trên lòng bàn tay theo đúng màu cử chỉ
-        if (palmCount > 0) {
-          const cx = palmX / palmCount;
-          const cy = palmY / palmCount;
-          if (hand.pose === 'pinch' && !isTwoHandZoom) {
-            const angle = reducedMotion ? 0 : (nowMs / 1000) * 4.2;
-            ctx.beginPath();
-            ctx.arc(cx, cy, 22, angle, angle + Math.PI * 1.45);
-            ctx.strokeStyle = strokeColor;
-            ctx.lineWidth = 3.2;
-            ctx.stroke();
-          } else if (hand.pose === 'open') {
-            ctx.beginPath();
-            ctx.arc(cx, cy, 18, 0, Math.PI * 2);
-            ctx.strokeStyle = COLOR_BRAKE_RED;
-            ctx.lineWidth = 3;
-            ctx.stroke();
-          } else {
-            ctx.beginPath();
-            ctx.arc(cx, cy, 9, 0, Math.PI * 2);
-            ctx.strokeStyle = strokeColor;
-            ctx.lineWidth = 2;
-            ctx.stroke();
-          }
-        }
-
-        const thumb = pts[THUMB_TIP_IDX];
-        const index = pts[INDEX_TIP_IDX];
-        if (hand.pose === 'pinch' && thumb && index) {
-          const px = ((thumb.x + index.x) / 2) * stageW;
-          const py = ((thumb.y + index.y) / 2) * stageH;
-          pinchCenters.push({ x: px, y: py });
-          ctx.beginPath();
-          ctx.arc(px, py, 14, 0, Math.PI * 2);
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = 2.8;
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(px, py, 4.5, 0, Math.PI * 2);
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fill();
-        }
-      }
-
-      const leftPinch = pinchCenters[0];
-      const rightPinch = pinchCenters[1];
-      if (leftPinch && rightPinch) {
+      if (hasTwoHandLine && leftPinch && rightPinch) {
+        const lx = leftPinch.x * stageW;
+        const ly = leftPinch.y * stageH;
+        const rx = rightPinch.x * stageW;
+        const ry = rightPinch.y * stageH;
         const cx = (activeCenter?.x ?? 0.5) * stageW;
         const cy = (activeCenter?.y ?? 0.5) * stageH;
         ctx.beginPath();
-        ctx.moveTo(leftPinch.x, leftPinch.y);
-        ctx.quadraticCurveTo(cx, cy, rightPinch.x, rightPinch.y);
-        ctx.strokeStyle = 'rgba(52, 211, 153, 0.35)';
-        ctx.lineWidth = 7;
+        ctx.moveTo(lx, ly);
+        ctx.quadraticCurveTo(cx, cy, rx, ry);
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.28)';
+        ctx.lineWidth = 5;
         ctx.stroke();
 
         ctx.beginPath();
-        ctx.moveTo(leftPinch.x, leftPinch.y);
-        ctx.quadraticCurveTo(cx, cy, rightPinch.x, rightPinch.y);
+        ctx.moveTo(lx, ly);
+        ctx.quadraticCurveTo(cx, cy, rx, ry);
         ctx.strokeStyle = COLOR_ZOOM_EMERALD;
-        ctx.lineWidth = 2.4;
+        ctx.lineWidth = 2;
         ctx.stroke();
-      } else if (gestureKind === 'point_carry' && pointer && activeCenter) {
+      } else if (hasCarryLine && primaryAnchor && activeCenter) {
         ctx.beginPath();
-        ctx.moveTo(pointer.x * stageW, pointer.y * stageH);
+        ctx.moveTo(primaryAnchor.x * stageW, primaryAnchor.y * stageH);
         ctx.lineTo(activeCenter.x * stageW, activeCenter.y * stageH);
-        ctx.strokeStyle = COLOR_POINT_CYAN;
-        ctx.lineWidth = 2.2;
-        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash(LINE_DASH_CARRY);
         ctx.stroke();
-        ctx.setLineDash([]);
+        ctx.setLineDash(LINE_DASH_EMPTY);
+      } else if (hasFocusLine) {
+        const focusCenter = sceneRef.current?.getScreenCenter(activeTargetId) ?? activeCenter;
+        const handAnchor = leftPinch ?? primaryAnchor;
+        if (focusCenter && handAnchor) {
+          const hx = handAnchor.x * stageW;
+          const hy = handAnchor.y * stageH;
+          const tx = focusCenter.x * stageW;
+          const ty = focusCenter.y * stageH;
+          if (Math.hypot(tx - hx, ty - hy) > 8) {
+            ctx.beginPath();
+            ctx.moveTo(hx, hy);
+            ctx.lineTo(tx, ty);
+            ctx.strokeStyle = 'rgba(168, 85, 247, 0.24)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash(LINE_DASH_FOCUS);
+            ctx.stroke();
+            ctx.setLineDash(LINE_DASH_EMPTY);
+          }
+        }
       }
 
-      // Con trỏ Spatial Reticle 0 độ trễ (vẽ trực tiếp không qua lớp lọc đuổi phụ)
-      if (pointer) {
-        const rx = pointer.x * stageW;
-        const ry = pointer.y * stageH;
-        const reticleColor =
-          gestureKind === 'two_hand_zoom'
-            ? COLOR_ZOOM_EMERALD
-            : gestureKind === 'point_carry' ||
-                gestureKind === 'dwell' ||
-                gestureKind === 'hover' ||
-                gestureKind === 'flick'
-              ? COLOR_POINT_CYAN
-              : gestureKind === 'pinch_rotate'
-                ? COLOR_PINCH_PURPLE
-                : gestureKind === 'brake'
-                  ? COLOR_BRAKE_RED
-                  : COLOR_POINT_CYAN;
-        const radius = hoveredLabel ? 16 : 11;
+      // Velocity-Gated HUD: chỉ hiện tiến trình dwell / phanh khi tay giữ chậm trên mục tiêu hợp lệ.
+      if (isSlow && primaryAnchor) {
+        const ax = primaryAnchor.x * stageW;
+        const ay = primaryAnchor.y * stageH;
 
-        ctx.beginPath();
-        ctx.arc(rx, ry, radius, 0, Math.PI * 2);
-        ctx.strokeStyle = reticleColor;
-        ctx.lineWidth = 2.2;
-        ctx.stroke();
+        if (hasDwellRing) {
+          const liveDwell =
+            dwellSinceMs !== null
+              ? Math.min(1, Math.max(dwellProgress, (nowMs - dwellSinceMs) / POINT_DWELL_MS))
+              : Math.min(1, Math.max(0, dwellProgress));
+          if (liveDwell > 0.02) {
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.arc(ax, ay, 16, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+            ctx.lineWidth = 3;
+            ctx.stroke();
 
-        // Vòng tròn tiến độ dwell 0,6s quanh đầu ngón trỏ khi giữ chọn vật thể
-        const clampedDwell = Math.min(1, Math.max(0, dwellProgress));
-        if ((gestureKind === 'dwell' || dwellTargetId !== null) && clampedDwell > 0) {
-          const dwellRadius = radius + 7;
-          ctx.beginPath();
-          ctx.arc(rx, ry, dwellRadius, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
-          ctx.lineWidth = 3.5;
-          ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(ax, ay, 16, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * liveDwell);
+            ctx.strokeStyle = COLOR_POINT_CYAN;
+            ctx.lineWidth = 3;
+            ctx.stroke();
+          }
+        } else if (hasBrakeCandidate) {
+          const activeMoving = sceneRef.current?.getMetrics().activeMoving ?? false;
+          const hasValidBrakeTarget = hoveredId !== null || activeMoving;
+          if (hasValidBrakeTarget) {
+            const liveBrake =
+              brakeLatched || gestureKind === 'brake'
+                ? 1
+                : stillSinceMs !== null
+                  ? Math.min(1, Math.max(0, (nowMs - stillSinceMs) / BRAKE_HOLD_MS))
+                  : 0;
+            if (liveBrake > 0.05) {
+              ctx.lineCap = 'round';
+              ctx.beginPath();
+              ctx.arc(ax, ay, 18, 0, Math.PI * 2);
+              ctx.strokeStyle = 'rgba(251, 113, 133, 0.22)';
+              ctx.lineWidth = 3;
+              ctx.stroke();
 
-          ctx.beginPath();
-          ctx.arc(rx, ry, dwellRadius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * clampedDwell);
-          ctx.strokeStyle = COLOR_POINT_CYAN;
-          ctx.lineWidth = 3.5;
-          ctx.stroke();
-        } else if (gestureKind === 'point_carry') {
-          ctx.beginPath();
-          ctx.arc(rx, ry, radius + 6, 0, Math.PI * 2);
-          ctx.strokeStyle = COLOR_POINT_CYAN;
-          ctx.lineWidth = 2.6;
-          ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(ax, ay, 18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * liveBrake);
+              ctx.strokeStyle = COLOR_BRAKE_RED;
+              ctx.lineWidth = 3;
+              ctx.stroke();
+            }
+          }
         }
-
-        const tickInner = radius + 3;
-        const tickOuter = radius + 8;
-        ctx.beginPath();
-        ctx.moveTo(rx - tickOuter, ry);
-        ctx.lineTo(rx - tickInner, ry);
-        ctx.moveTo(rx + tickInner, ry);
-        ctx.lineTo(rx + tickOuter, ry);
-        ctx.moveTo(rx, ry - tickOuter);
-        ctx.lineTo(rx, ry - tickInner);
-        ctx.moveTo(rx, ry + tickInner);
-        ctx.lineTo(rx, ry + tickOuter);
-        ctx.strokeStyle = reticleColor;
-        ctx.lineWidth = 1.8;
-        ctx.stroke();
       }
     };
 
@@ -981,13 +975,13 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         return;
       }
       dead = true;
+      hudResizeObserver.disconnect();
       sceneRef.current?.setFrameHook(null);
+      sceneRef.current?.setRotationSession(null);
       cancelVfc();
-      if (worker) {
-        worker.postMessage({ type: 'dispose' });
-        worker.terminate();
-        worker = undefined;
-      }
+      const oldWorker = worker;
+      worker = undefined;
+      void disposeAndTerminateWorker(oldWorker);
       mainHandle?.model.close();
       mainHandle = undefined;
       stopCameraTracks();
@@ -997,7 +991,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       setArMode('off');
     };
 
-    const onFrameTick = (now: number): void => {
+    const onCaptureTick = (now: number): void => {
       if (dead) {
         return;
       }
@@ -1006,20 +1000,26 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         const elapsedSec = (now - lastHudTick) / 1000;
         const hz = elapsedSec > 0 ? detectCount / elapsedSec : 0;
         const renderFps = sceneRef.current?.getMetrics().fps ?? 0;
-        setMetrics({
+        const nextMetrics: HudMetrics = {
           renderFps,
           handHz: hz,
           detectMs: lastDetectMs,
+          loopMs: lastLoopMs,
           delegate: lastDelegate,
-        });
+        };
+        setMetrics((prev) => (hasHudMetricsChanged(prev, nextMetrics) ? nextMetrics : prev));
         detectCount = 0;
         lastHudTick = now;
       }
 
       const video = videoRef.current;
       const canProcessVideo =
-        !busy &&
+        !document.hidden &&
+        !recovering &&
+        !inFlight &&
         video !== null &&
+        !video.paused &&
+        !video.ended &&
         video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
         video.videoWidth > 0 &&
         video.videoHeight > 0;
@@ -1038,12 +1038,17 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       }
 
       if (hasNewVideoFrame && video) {
-        const scaled = computeScaledSize(video.videoWidth, video.videoHeight, INPUT_SIZE_FAST_PX);
-
+        const scaled = computeScaledSize(
+          video.videoWidth,
+          video.videoHeight,
+          WORKER_INPUT_WIDTH_PX,
+        );
         if (mainHandle) {
+          const captureStartedAt = performance.now();
           const surface = ensureScaleCanvas(scaled.width, scaled.height);
           const source: HTMLCanvasElement | HTMLVideoElement = surface ? surface.canvas : video;
           if (surface) {
+            surface.ctx.imageSmoothingQuality = 'low';
             surface.ctx.drawImage(video, 0, 0, scaled.width, scaled.height);
           }
           try {
@@ -1052,6 +1057,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             const t0 = performance.now();
             const detection = mainHandle.model.detectForVideo(source, safeTs);
             const ms = performance.now() - t0;
+            const loopMs = Math.max(ms, performance.now() - captureStartedAt);
             const landmarks: readonly (readonly WorkerPoint3D[])[] = detection.landmarks.map(
               (hand) => hand.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
             );
@@ -1059,7 +1065,41 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
               const cat = detection.handednesses[idx]?.[0]?.categoryName;
               return cat === 'Left' ? 'Left' : 'Right';
             });
-            processDetectedHands(landmarks, handednesses, ms, mainHandle.delegate, safeTs);
+            processDetectedHands(
+              landmarks,
+              handednesses,
+              ms,
+              loopMs,
+              formatDelegateLabel(
+                mainHandle.delegate,
+                Boolean(mainHandle.fallbackReason) ||
+                  (delegatePref === 'AUTO' && autoCpuSessionRef.current),
+              ),
+              Math.min(now, captureStartedAt),
+            );
+            const decision = evaluateGpuSlowGuard(mainGpuGuard, {
+              delegate: mainHandle.delegate,
+              detectMs: ms,
+              handCount: landmarks.length,
+            });
+            if (decision.shouldFallbackToCpu) {
+              autoCpuSessionRef.current = true;
+              recovering = true;
+              mainHandle.model.close();
+              mainHandle = undefined;
+              clearOverlayCanvas();
+              sceneRef.current?.applyCommand({
+                kind: 'release',
+                releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
+              });
+              setBanner({
+                tone: 'loading',
+                icon: '⏳',
+                text: 'GPU luồng chính bị nghẽn · Đang chuyển sang Worker CPU (WASM SIMD)…',
+              });
+              setRuntime('worker');
+              return;
+            }
           } catch (err: unknown) {
             const parts = extractErrorParts(err);
             shutdownCamera(
@@ -1070,19 +1110,41 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             return;
           }
         } else if (worker) {
-          busy = true;
+          inFlight = true;
           const activeWorker = worker;
+          const captureStartedAt = performance.now();
           createScaledBitmap(video, scaled.width, scaled.height)
             .then((frame) => {
-              if (dead || activeWorker !== worker) {
-                frame.close();
-                busy = false;
-                return;
+              let transferred = false;
+              try {
+                if (dead || recovering || activeWorker !== worker) {
+                  inFlight = false;
+                  return;
+                }
+                activeWorker.postMessage({ type: 'frame', frame, t: captureStartedAt }, [frame]);
+                transferred = true;
+              } catch (err: unknown) {
+                inFlight = false;
+                if (!dead) {
+                  const parts = extractErrorParts(err);
+                  shutdownCamera(
+                    'error',
+                    '⚠️',
+                    'Lỗi gửi khung hình (' +
+                      parts.name +
+                      ': ' +
+                      parts.message +
+                      ') · Chuyển chuột/cảm ứng',
+                  );
+                }
+              } finally {
+                if (!transferred) {
+                  frame.close();
+                }
               }
-              activeWorker.postMessage({ type: 'frame', frame, t: now }, [frame]);
             })
             .catch((err: unknown) => {
-              busy = false;
+              inFlight = false;
               if (!dead) {
                 const parts = extractErrorParts(err);
                 shutdownCamera(
@@ -1098,10 +1160,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             });
         }
       }
-
-      if (!dead) {
-        drawHoloOverlay(performance.now());
-      }
     };
 
     const start = async (): Promise<void> => {
@@ -1111,20 +1169,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           err.name = 'NotSupportedError';
           throw err;
         }
-        isRequestingCameraRef.current = true;
-        let stream: MediaStream;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: 'user',
-              width: { ideal: CAMERA_IDEAL_WIDTH },
-              height: { ideal: CAMERA_IDEAL_HEIGHT },
-            },
-            audio: false,
-          });
-        } finally {
-          isRequestingCameraRef.current = false;
-        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: 'user',
+            width: { ideal: CAMERA_IDEAL_WIDTH },
+            height: { ideal: CAMERA_IDEAL_HEIGHT },
+          },
+          audio: false,
+        });
         if (dead) {
           stream.getTracks().forEach((track) => track.stop());
           return;
@@ -1143,90 +1195,177 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         return;
       }
 
-      const activateLoop = (delegate: string): void => {
+      const activateLoop = (delegate: string, customBannerText?: string): void => {
         if (dead) {
           return;
         }
+        recovering = false;
+        inFlight = false;
         lastDelegate = delegate;
-        const rtLabel = runtime === 'main' ? 'Siêu nhạy GPU' : 'Worker 144 FPS';
+        setMetrics((prev) => {
+          const next: HudMetrics = { ...prev, delegate };
+          return hasHudMetricsChanged(prev, next) ? next : prev;
+        });
+        const rtLabel = runtime === 'main' ? 'Siêu nhạy' : 'Worker 144 FPS';
         setBanner({
           tone: 'active',
           icon: '●',
           text:
+            customBannerText ??
             rtLabel +
-            ' (' +
-            delegate +
-            ') · 🔵 1 ngón: Giữ 0,6s chọn & dời · 🟣 1 tay chụm: Xoay 360° · 🟢 2 tay chụm: Zoom · 🔴 5 ngón: Phanh',
+              ' (' +
+              delegate +
+              ') · 🔵 1 ngón: Giữ 0,6s chọn & dời · 🟣 1 tay chụm: Xoay 360° · 🟢 2 tay chụm: Zoom · 🔴 5 ngón: Phanh',
         });
         lastHudTick = performance.now();
-        scheduleVfc();
-        sceneRef.current?.setFrameHook(onFrameTick);
+        if (vfcId === null) {
+          scheduleVfc();
+        }
+        sceneRef.current?.setFrameHook(onCaptureTick, drawHoloOverlay);
       };
+
+      const initialPref: DelegatePreference =
+        delegatePref === 'AUTO' && autoCpuSessionRef.current ? 'CPU' : delegatePref;
+      const initialAutoFallback = delegatePref === 'AUTO' && autoCpuSessionRef.current;
 
       if (runtime === 'main') {
         const created = await createLandmarker({
           origin: location.origin,
           isModule: false,
           numHands: 2,
-          delegatePreference: 'AUTO',
+          delegatePreference: initialPref,
         });
         if (dead) {
           created.model.close();
           return;
         }
         mainHandle = created;
-        activateLoop(created.delegate);
+        activateLoop(
+          formatDelegateLabel(
+            created.delegate,
+            Boolean(created.fallbackReason) || initialAutoFallback,
+          ),
+        );
       } else {
-        worker = new Worker(new URL('../features/hand-input/worker.ts', import.meta.url), {
-          type: 'module',
-        });
-        worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+        const launchWorker = (pref: DelegatePreference, isAutoFallback: boolean): void => {
           if (dead) {
             return;
           }
-          const data = event.data;
-          if (data.type === 'error') {
-            busy = false;
+          const nextWorker = new Worker(
+            new URL('../features/hand-input/worker.ts', import.meta.url),
+            { type: 'module' },
+          );
+          worker = nextWorker;
+
+          const respawnCpuWorker = async (_reason: string): Promise<void> => {
+            if (dead || worker !== nextWorker) {
+              return;
+            }
+            recovering = true;
+            inFlight = false;
+            autoCpuSessionRef.current = true;
+            worker = undefined;
+            clearOverlayCanvas();
+            sceneRef.current?.applyCommand({
+              kind: 'release',
+              releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
+            });
+            lastLegendRef.current = 'none';
+            setActiveLegend('none');
+            setBanner({
+              tone: 'loading',
+              icon: '⏳',
+              text: 'Đang tối ưu sang CPU (WASM SIMD)…',
+            });
+            await disposeAndTerminateWorker(nextWorker);
+            if (dead) {
+              return;
+            }
+            launchWorker('CPU', true);
+          };
+
+          nextWorker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+            if (dead || worker !== nextWorker) {
+              return;
+            }
+            const data = event.data;
+            if (data.type === 'disposed') {
+              return;
+            }
+            if (data.type === 'dropped') {
+              inFlight = false;
+              return;
+            }
+            if (data.type === 'request-cpu-fallback') {
+              void respawnCpuWorker(data.reason);
+              return;
+            }
+            if (data.type === 'error') {
+              inFlight = false;
+              if (pref !== 'CPU') {
+                void respawnCpuWorker(data.errorName + ': ' + data.errorMessage);
+                return;
+              }
+              shutdownCamera(
+                'error',
+                '⚠️',
+                'Lỗi Web Worker (' +
+                  data.errorName +
+                  ': ' +
+                  data.errorMessage +
+                  ') · Chuyển chuột/cảm ứng',
+              );
+              return;
+            }
+            if (data.type === 'ready') {
+              const autoFlag = Boolean(data.autoFallback || isAutoFallback || data.fallbackReason);
+              const label = formatDelegateLabel(data.delegate, autoFlag);
+              activateLoop(
+                label,
+                isAutoFallback
+                  ? 'Đã tự động chuyển sang ' + label + ' (WASM SIMD) để tránh nghẽn GPU'
+                  : undefined,
+              );
+              return;
+            }
+            inFlight = false;
+            const loopMs = Math.max(data.detectMs, performance.now() - data.capturedAtMs);
+            processDetectedHands(
+              data.landmarks,
+              data.handednesses,
+              data.detectMs,
+              loopMs,
+              formatDelegateLabel(data.delegate, data.autoFallback || isAutoFallback),
+              data.capturedAtMs,
+            );
+          };
+          nextWorker.onerror = (event: ErrorEvent) => {
+            if (dead || worker !== nextWorker) {
+              return;
+            }
+            inFlight = false;
+            if (pref !== 'CPU') {
+              void respawnCpuWorker(event.message || 'Worker lỗi');
+              return;
+            }
             shutdownCamera(
               'error',
               '⚠️',
-              'Lỗi Web Worker (' +
-                data.errorName +
-                ': ' +
-                data.errorMessage +
+              'Worker lỗi (' +
+                (event.message || 'Không chạy được Worker') +
                 ') · Chuyển chuột/cảm ứng',
             );
-            return;
-          }
-          if (data.type === 'ready') {
-            activateLoop(data.delegate);
-            return;
-          }
-          busy = false;
-          processDetectedHands(
-            data.landmarks,
-            data.handednesses,
-            data.ms,
-            data.delegate,
-            data.capturedAtMs,
-          );
+          };
+          nextWorker.postMessage({
+            type: 'init',
+            origin: location.origin,
+            numHands: 2,
+            delegatePreference: pref,
+            autoFallback: isAutoFallback,
+          });
         };
-        worker.onerror = (event: ErrorEvent) => {
-          busy = false;
-          shutdownCamera(
-            'error',
-            '⚠️',
-            'Worker lỗi (' +
-              (event.message || 'Không chạy được Worker') +
-              ') · Chuyển chuột/cảm ứng',
-          );
-        };
-        worker.postMessage({
-          type: 'init',
-          origin: location.origin,
-          numHands: 2,
-          delegatePreference: 'AUTO',
-        });
+
+        launchWorker(initialPref, initialAutoFallback);
       }
     };
 
@@ -1246,33 +1385,32 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         shutdownCamera('idle', '⏸', 'Đã tắt camera khi ẩn tab · Chuột/cảm ứng vẫn hoạt động');
       }
     };
-    const onBlur = (): void => {
-      if (!isRequestingCameraRef.current) {
-        shutdownCamera('idle', '⏸', 'Đã tắt camera khi rời cửa sổ · Chuột/cảm ứng vẫn hoạt động');
-      }
-    };
     const onPageHide = (): void => {
       shutdownCamera('idle', '⏸', 'Đã tắt camera khi đóng trang');
     };
 
     document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('blur', onBlur);
     window.addEventListener('pagehide', onPageHide);
 
     return () => {
       dead = true;
+      hudResizeObserver.disconnect();
       sceneRef.current?.setFrameHook(null);
+      sceneRef.current?.setRotationSession(null);
+      sceneRef.current?.applyCommand({
+        kind: 'release',
+        releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
+      });
+      clearOverlayCanvas();
       cancelVfc();
-      if (worker) {
-        worker.postMessage({ type: 'dispose' });
-        worker.terminate();
-      }
+      const oldWorker = worker;
+      worker = undefined;
+      void disposeAndTerminateWorker(oldWorker);
       mainHandle?.model.close();
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('blur', onBlur);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [cameraActive, dispatchCommand, runtime, stopCameraTracks]);
+  }, [cameraActive, clearOverlayCanvas, delegatePref, dispatchCommand, runtime, stopCameraTracks]);
 
   const handleSelectArMode = (nextMode: ArVisualMode): void => {
     if (nextMode === 'off') {
@@ -1291,8 +1429,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         icon: '●',
         text:
           nextMode === 'cutout'
-            ? '✨ AR Tách nền · Ẩn nền camera, chỉ hiện bàn tay 4 màu & hình 3D real-time'
-            : '📷 AR Camera · Hình 3D chồng trực tiếp lên camera thật',
+            ? '✨ AR Tách nền · Ẩn nền camera, hiển thị bàn tay Hologram XR & hình 3D'
+            : '📷 AR Camera · Ẩn tay 3D, chỉ hiện vòng tâm XR mảnh gọn tại điểm tương tác',
       });
     }
     setArMode(nextMode);
@@ -1373,6 +1511,22 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             <button
               type="button"
               className="btn-glass"
+              aria-pressed={interactionMode === 'focus'}
+              onClick={() =>
+                setInteractionMode((prev) => (prev === 'direct' ? 'focus' : 'direct'))
+              }
+              title={
+                interactionMode === 'direct'
+                  ? 'Chạm trực tiếp: Tay ở nền trống không xoay nhầm hình cũ'
+                  : 'Xoay rảnh tay: Đặt tay ở nền trống và chụm để xoay khối tâm điểm'
+              }
+            >
+              <span aria-hidden="true">{interactionMode === 'direct' ? '👆 ' : '🎯 '}</span>
+              {interactionMode === 'direct' ? 'Chạm trực tiếp' : 'Xoay rảnh tay'}
+            </button>
+            <button
+              type="button"
+              className="btn-glass"
               aria-pressed={soundOn}
               onClick={() => setSoundOn((prev) => !prev)}
             >
@@ -1408,6 +1562,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             </button>
           </div>
         </div>
+
+        {/* Nhãn góc nhìn chuẩn SGK vừa hút (±6°, tự ẩn sau ~1,2s) */}
+        {snapBadge !== null ? (
+          <div className="view-snap-pill" role="status" aria-live="polite">
+            <span aria-hidden="true">🧲 </span>
+            <span>{snapBadge}</span>
+          </div>
+        ) : null}
 
         {/* Thanh 4 màu cử chỉ trực tiếp: sáng đèn đúng màu bàn tay đang phát hiện */}
         <div
@@ -1530,6 +1692,26 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
                 >
                   <span aria-hidden="true">{item.id === sceneSnapshot.activeId ? '● ' : '○ '}</span>
                   {item.label}
+                </button>
+              ))}
+            </div>
+            <hr className="drawer-divider" />
+            <strong>Bộ xử lý nhận tay (Delegate)</strong>
+            <div className="shape-chips" role="group" aria-label="Chọn bộ xử lý nhận tay">
+              {DELEGATE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="shape-chip-btn"
+                  aria-pressed={delegatePref === opt.id}
+                  onClick={() => {
+                    if (opt.id !== 'CPU') {
+                      autoCpuSessionRef.current = false;
+                    }
+                    setDelegatePref(opt.id);
+                  }}
+                >
+                  {opt.label}
                 </button>
               ))}
             </div>

@@ -23,6 +23,7 @@ export function oneEuro(
   t: number,
   minCutoff = DEFAULT_MIN_CUTOFF_HZ,
   beta = DEFAULT_BETA,
+  dCutoff = DEFAULT_DERIVATIVE_CUTOFF_HZ,
 ): FilterState {
   if (!Number.isFinite(x) || !Number.isFinite(t)) {
     return prev ?? { t: 0, x: 0, dx: 0 };
@@ -37,10 +38,17 @@ export function oneEuro(
   if (dtMs > FILTER_RESET_GAP_MS) {
     return { t, x, dx: 0 };
   }
+  const safeMinCutoff = Number.isFinite(minCutoff)
+    ? Math.max(MIN_SAFE_CUTOFF_HZ, minCutoff)
+    : DEFAULT_MIN_CUTOFF_HZ;
+  const safeBeta = Number.isFinite(beta) && beta >= 0 ? beta : DEFAULT_BETA;
+  const safeDCutoff = Number.isFinite(dCutoff)
+    ? Math.max(MIN_SAFE_CUTOFF_HZ, dCutoff)
+    : DEFAULT_DERIVATIVE_CUTOFF_HZ;
   const dtSec = dtMs / MS_PER_SECOND;
   const rawDx = (x - prev.x) / dtSec;
-  const dx = prev.dx + smoothingAlpha(DEFAULT_DERIVATIVE_CUTOFF_HZ, dtSec) * (rawDx - prev.dx);
-  const cutoff = Math.max(MIN_SAFE_CUTOFF_HZ, minCutoff + beta * Math.abs(dx));
+  const dx = prev.dx + smoothingAlpha(safeDCutoff, dtSec) * (rawDx - prev.dx);
+  const cutoff = Math.max(MIN_SAFE_CUTOFF_HZ, safeMinCutoff + safeBeta * Math.abs(dx));
   const filteredX = prev.x + smoothingAlpha(cutoff, dtSec) * (x - prev.x);
   return { t, x: filteredX, dx };
 }

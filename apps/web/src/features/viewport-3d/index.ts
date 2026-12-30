@@ -1,6 +1,28 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import * as THREE from 'three';
-import type { Command, ObjectId, SceneTarget, ScreenPoint } from '@jld/gesture-engine';
+import {
+  findMagneticViewSnap,
+  ROTATE_DRAG_RAD_PER_UNIT,
+  SGK_DEFAULT_ROT_X,
+  SGK_DEFAULT_ROT_Y,
+  SGK_VIEW_PRESETS,
+  shouldAllowMagneticViewSnap,
+  SPIN_GAIN_RAD_S,
+  VIEW_SNAP_THRESHOLD_DEG,
+  type Command,
+  type ObjectId,
+  type SceneTarget,
+  type ScreenPoint,
+} from '@jld/gesture-engine';
+
+import {
+  createHand3DRenderer,
+  type HandFrameBufferInput,
+  type HandSampleInput,
+  type RenderedHandTelemetry,
+} from './hand-renderer';
+
+export type { HandFrameBufferInput, HandSampleInput, RenderedHandTelemetry };
 
 export type ViewportTheme = 'dark' | 'light';
 export type ShapeKind = 'pyramid' | 'cube' | 'prism' | 'sphere' | 'octahedron';
@@ -22,6 +44,14 @@ export interface ViewportMetrics {
   readonly activeMoving: boolean;
 }
 
+export interface ViewSnapEvent {
+  readonly shapeId: ObjectId;
+  readonly shapeLabel: string;
+  readonly presetId: string;
+  readonly presetLabel: string;
+  readonly angleDeg: number;
+}
+
 export interface HoloSceneViewport {
   readonly addShape: (kind: ShapeKind) => ShapeSummary;
   readonly removeSelected: () => void;
@@ -29,19 +59,27 @@ export interface HoloSceneViewport {
   readonly selectShape: (id: ObjectId) => void;
   readonly pickAtClientPoint: (clientX: number, clientY: number) => ObjectId | null;
   readonly setPointerHint: (point: ScreenPoint | null) => void;
+  readonly setRotationSession: (targetId: ObjectId | null) => void;
+  readonly setHandFrame: (input: HandFrameBufferInput | null) => void;
+  readonly setArCameraMode: (active: boolean) => void;
+  readonly getHandTelemetry: () => RenderedHandTelemetry;
   readonly setStudioFloorVisible: (visible: boolean) => void;
   readonly setVertexLabelsVisible: (visible: boolean) => void;
-  readonly setFrameHook: (hook: ((nowMs: number) => void) | null) => void;
+  readonly setFrameHook: (
+    beforeHandHook: ((nowMs: number) => void) | null,
+    afterHandHook?: ((nowMs: number) => void) | null,
+  ) => void;
   readonly getProjectedTargets: () => readonly SceneTarget[];
   readonly getSnapshot: () => SceneSnapshot;
   readonly getActiveScreenCenter: () => ScreenPoint | null;
+  readonly getScreenCenter: (id: ObjectId | null | undefined) => ScreenPoint | null;
   readonly applyCommand: (cmd: Command) => void;
   readonly setTheme: (theme: ViewportTheme) => void;
   readonly getMetrics: () => ViewportMetrics;
   readonly dispose: () => void;
 }
 
-const MAX_PIXEL_RATIO = 2;
+const MAX_PIXEL_RATIO = 1.5;
 const CAMERA_FOV_DEG = 44;
 const CAMERA_NEAR = 0.1;
 const CAMERA_FAR = 60;
@@ -49,21 +87,27 @@ const CAMERA_Z = 6.2;
 const CAMERA_Y = 0.2;
 const FLOOR_Y = -1.78;
 
-const DEFAULT_ROT_X = 0.34;
-const DEFAULT_ROT_Y = -0.58;
-const ROTATE_GAIN_RAD = 5.6;
-const SPIN_GAIN_RAD_S = 3.5;
+const DEFAULT_ROT_X = SGK_DEFAULT_ROT_X;
+const DEFAULT_ROT_Y = SGK_DEFAULT_ROT_Y;
+const ROTATE_GAIN_RAD = ROTATE_DRAG_RAD_PER_UNIT;
 const MAX_SPIN_RAD_S = 9.5;
 const SPIN_DAMPING = 1.1;
 const SPIN_STOP_EPSILON = 0.015;
+const SNAP_SLERP_DAMPING = 14;
+const ROTATE_SPEED_DECAY_MS = 240;
+const ROTATE_SPEED_MIN_DT_SEC = 0.008;
+const ROTATE_SPEED_EMA_ALPHA = 0.4;
+const POINTER_ROTATE_HOLD_MS = 140;
 
-// Độ bám cực nhạy theo thời gian thực (đạt ~95% trong < 50ms ở 60–144 FPS, không trễ tay).
-const POS_DAMPING = 55;
-const ROT_DAMPING = 55;
-const SCALE_DAMPING = 34;
+// Nội suy mũ phía render: dữ liệu tay ~20 Hz vẫn hiển thị mượt trên màn hình 60–144 Hz.
+const POS_DAMPING = 24;
+const ROT_DAMPING = 24;
+const SCALE_DAMPING = 22;
 const PULSE_DECAY_RATE = 12;
 const GRAB_SCALE_BOOST = 0.06;
 const PROXIMITY_RADIUS = 0.32;
+const VERTEX_LABEL_DIRTY_PX = 0.5;
+const INACTIVE_VERTEX_LABEL_OPACITY = 0.45;
 
 const SLIDE_DAMPING = 2.4;
 const SLIDE_STOP_EPSILON = 0.02;
@@ -99,42 +143,30 @@ const SHAPE_LABELS: Readonly<Record<ShapeKind, string>> = {
 
 const THEME_PALETTE = {
   dark: {
-    edgeIdle: 0xcbd8f5,
-    edgeHover: 0x38bdf8,
-    edgeActive: 0x34d399,
-    edgeGrab: 0xffc857,
+    edgeIdle: 0x94a3b8,
+    edgeHover: 0x7dd3fc,
+    edgeActive: 0x38bdf8,
+    edgeGrab: 0xfde047,
     faceIdle: 0x3b82f6,
     faceActive: 0x38bdf8,
-    faceGrab: 0xffc857,
-    ringActive: 0x34d399,
-    ringHover: 0x38bdf8,
-    ringGrab: 0xffc857,
+    faceGrab: 0x38bdf8,
     vertexDot: 0xf8fafc,
     rightAngle: 0xffc857,
-    vertexText: '#F8FAFC',
-    vertexHalo: 'rgba(14, 19, 32, 0.88)',
-    vertexRing: '#38BDF8',
     gridMain: 0x2a3f63,
     gridSub: 0x18253d,
     badgeText: '#EEF2FF',
     badgeBg: 'rgba(14, 19, 32, 0.86)',
   },
   light: {
-    edgeIdle: 0x1e293b,
+    edgeIdle: 0x475569,
     edgeHover: 0x0284c7,
-    edgeActive: 0x146c3a,
+    edgeActive: 0x0369a1,
     edgeGrab: 0xb45309,
     faceIdle: 0x0284c7,
     faceActive: 0x0b6e99,
-    faceGrab: 0xd97706,
-    ringActive: 0x146c3a,
-    ringHover: 0x0284c7,
-    ringGrab: 0xb45309,
+    faceGrab: 0x0b6e99,
     vertexDot: 0x0f172a,
     rightAngle: 0xb45309,
-    vertexText: '#0F172A',
-    vertexHalo: 'rgba(255, 255, 255, 0.94)',
-    vertexRing: '#0284C7',
     gridMain: 0x94a3b8,
     gridSub: 0xdbe4ef,
     badgeText: '#17202E',
@@ -149,8 +181,12 @@ interface VertexSpec {
 }
 
 interface VertexLabelEntry {
-  readonly name: string;
-  readonly material: THREE.SpriteMaterial;
+  readonly localPos: THREE.Vector3;
+  readonly el: HTMLSpanElement;
+  lastX: number;
+  lastY: number;
+  lastOpacity: number;
+  visible: boolean;
 }
 
 interface ShapeEntity {
@@ -164,10 +200,7 @@ interface ShapeEntity {
   readonly edgeMaterial: THREE.LineBasicMaterial;
   readonly vertexDotMaterial: THREE.MeshBasicMaterial;
   readonly rightAngleMaterial: THREE.LineBasicMaterial | null;
-  readonly vertexLabelsGroup: THREE.Group;
   readonly vertexLabels: readonly VertexLabelEntry[];
-  readonly ringMesh: THREE.Mesh;
-  readonly ringMaterial: THREE.MeshBasicMaterial;
   readonly contactOrb: THREE.Mesh;
   readonly contactOrbMaterial: THREE.MeshBasicMaterial;
   readonly shadowMesh: THREE.Mesh;
@@ -182,7 +215,15 @@ interface ShapeEntity {
   readonly velocity: THREE.Vector3;
   readonly quaternion: THREE.Quaternion;
   readonly targetQuaternion: THREE.Quaternion;
+  readonly snapTargetQuat: THREE.Quaternion;
   readonly angularVelocity: THREE.Vector2;
+  pointerRotateUntilMs: number;
+  lastRotateSpeedRadS: number;
+  lastRotateAtMs: number;
+  accumRotateRad: number;
+  snapArmed: boolean;
+  snapping: boolean;
+  snappedPresetId: string | null;
   hasGrabAnchor: boolean;
   grabPulse: number;
   proximity: number;
@@ -235,40 +276,6 @@ function createBadgeTexture(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(label, canvas.width / 2, canvas.height / 2 + 1);
-  }
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.needsUpdate = true;
-  return texture;
-}
-
-function createVertexLabelTexture(
-  name: string,
-  textColor: string,
-  haloColor: string,
-  ringColor: string,
-): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 128, 128);
-    ctx.beginPath();
-    ctx.arc(64, 64, 48, 0, Math.PI * 2);
-    ctx.fillStyle = haloColor;
-    ctx.fill();
-    ctx.strokeStyle = ringColor;
-    ctx.lineWidth = 4;
-    ctx.stroke();
-
-    ctx.fillStyle = textColor;
-    ctx.font =
-      name.length > 1
-        ? '700 54px "Be Vietnam Pro", system-ui, sans-serif'
-        : '700 62px "Be Vietnam Pro", system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(name, 64, 66);
   }
   const texture = new THREE.CanvasTexture(canvas);
   texture.needsUpdate = true;
@@ -394,6 +401,7 @@ export function createHoloScene(
   container: HTMLElement,
   initialTheme: ViewportTheme,
   onSceneChange?: (snapshot: SceneSnapshot) => void,
+  onViewSnap?: (event: ViewSnapEvent | null) => void,
 ): HoloSceneViewport {
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 1, CAMERA_NEAR, CAMERA_FAR);
@@ -410,7 +418,11 @@ export function createHoloScene(
   renderer.domElement.style.display = 'block';
   renderer.domElement.style.width = '100%';
   renderer.domElement.style.height = '100%';
-  container.replaceChildren(renderer.domElement);
+
+  const vertexLabelLayer = document.createElement('div');
+  vertexLabelLayer.className = 'vertex-labels-layer';
+  vertexLabelLayer.setAttribute('aria-hidden', 'true');
+  container.replaceChildren(renderer.domElement, vertexLabelLayer);
 
   const ambientLight = new THREE.AmbientLight(0xffffff, 0.94);
   const keyLight = new THREE.DirectionalLight(0xffffff, 0.84);
@@ -423,6 +435,7 @@ export function createHoloScene(
   let floorVisible = true;
   let vertexLabelsVisible = true;
   let frameHook: ((nowMs: number) => void) | null = null;
+  let afterHandHook: ((nowMs: number) => void) | null = null;
   let floorGrid = new THREE.GridHelper(
     14,
     24,
@@ -435,19 +448,31 @@ export function createHoloScene(
   const sharedShadowTexture = createShadowTexture();
   const sharedShadowGeom = new THREE.PlaneGeometry(2.1, 2.1);
   const sharedVertexDotGeom = new THREE.SphereGeometry(0.036, 12, 12);
+  const handRenderer = createHand3DRenderer(scene, initialTheme);
 
   let nextSeq = 1;
   let activeId: ObjectId | null = null;
   let hoveredId: ObjectId | null = null;
   let pointerHint: ScreenPoint | null = null;
+  let gestureRotatingId: ObjectId | null = null;
+  let viewportWidth = 1;
+  let viewportHeight = 1;
+  let visibleHalfW = 1;
+  let visibleHalfH = 1;
   const entities: ShapeEntity[] = [];
 
   const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
   const raycaster = new THREE.Raycaster();
   const ndcVec = new THREE.Vector2();
   const projVec = new THREE.Vector3();
+  const vertexWorldVec = new THREE.Vector3();
+  const tempWorldVec = new THREE.Vector3();
   const deltaQuat = new THREE.Quaternion();
   const trackAxis = new THREE.Vector3();
+  const probeQuat = { x: 0, y: 0, z: 0, w: 1 };
+  const activeCenterBuf = { x: 0, y: 0 };
+  const screenCenterBuf = { x: 0, y: 0 };
+  const metricsBuf = { fps: 0, activeMoving: false };
   const defaultQuat = new THREE.Quaternion().setFromEuler(
     new THREE.Euler(DEFAULT_ROT_X, DEFAULT_ROT_Y, 0, 'YXZ'),
   );
@@ -459,22 +484,12 @@ export function createHoloScene(
   let fpsWindowStart = lastFrameMs;
   let measuredFps = 0;
 
-  const getVisibleHalfExtents = (): { readonly halfW: number; readonly halfH: number } => {
-    const vFovRad = (CAMERA_FOV_DEG * Math.PI) / 180;
-    const halfH = Math.tan(vFovRad / 2) * CAMERA_Z;
-    const halfW = halfH * Math.max(0.5, camera.aspect);
-    return { halfW, halfH };
+  const screenToWorldAtZ0 = (pt: ScreenPoint, out: THREE.Vector3): THREE.Vector3 => {
+    return out.set((pt.x * 2 - 1) * visibleHalfW, (1 - pt.y * 2) * visibleHalfH, 0);
   };
 
-  const screenToWorldAtZ0 = (pt: ScreenPoint): THREE.Vector3 => {
-    const { halfW, halfH } = getVisibleHalfExtents();
-    return new THREE.Vector3((pt.x * 2 - 1) * halfW, (1 - pt.y * 2) * halfH, 0);
-  };
-
-  const screenDeltaToWorld = (dx: number, dy: number): { readonly wx: number; readonly wy: number } => {
-    const { halfW, halfH } = getVisibleHalfExtents();
-    return { wx: dx * (halfW * 2), wy: -dy * (halfH * 2) };
-  };
+  const screenDeltaToWorldX = (dx: number): number => dx * (visibleHalfW * 2);
+  const screenDeltaToWorldY = (dy: number): number => -dy * (visibleHalfH * 2);
 
   const getSnapshot = (): SceneSnapshot => ({
     shapes: entities.map((e) => ({ id: e.id, kind: e.kind, label: e.label })),
@@ -507,40 +522,29 @@ export function createHoloScene(
     return [offset, 0.35];
   };
 
-  const updateEntityVisuals = (entity: ShapeEntity, timeSec: number): void => {
+  const updateEntityVisuals = (entity: ShapeEntity, isManipulated: boolean): void => {
     const pal = THEME_PALETTE[theme];
-    const pulse = reducedMotionQuery.matches ? 1 : 0.88 + 0.12 * Math.sin(timeSec * 4.5);
-    const proxBoost = entity.proximity * 0.1;
+    const proxBoost = entity.proximity * 0.06;
 
-    if (entity.grabbed) {
+    if (isManipulated) {
       entity.edgeMaterial.color.setHex(pal.edgeGrab);
       entity.faceMaterial.color.setHex(pal.faceGrab);
-      entity.faceMaterial.opacity = 0.3;
-      entity.ringMaterial.color.setHex(pal.ringGrab);
-      entity.ringMaterial.opacity = 0.92 * pulse;
-      entity.ringMesh.visible = true;
+      entity.faceMaterial.opacity = 0.19;
       entity.badgeSprite.visible = true;
     } else if (entity.selected) {
       entity.edgeMaterial.color.setHex(pal.edgeActive);
       entity.faceMaterial.color.setHex(pal.faceActive);
-      entity.faceMaterial.opacity = (entity.hovered ? 0.24 : 0.17) + proxBoost;
-      entity.ringMaterial.color.setHex(pal.ringActive);
-      entity.ringMaterial.opacity = Math.min(0.95, (0.7 + entity.proximity * 0.25) * pulse);
-      entity.ringMesh.visible = true;
+      entity.faceMaterial.opacity = (entity.hovered ? 0.16 : 0.13) + proxBoost * 0.5;
       entity.badgeSprite.visible = true;
     } else if (entity.hovered || entity.proximity > 0.35) {
       entity.edgeMaterial.color.setHex(pal.edgeHover);
       entity.faceMaterial.color.setHex(pal.faceActive);
-      entity.faceMaterial.opacity = 0.14 + proxBoost;
-      entity.ringMaterial.color.setHex(pal.ringHover);
-      entity.ringMaterial.opacity = Math.min(0.75, (0.35 + entity.proximity * 0.4) * pulse);
-      entity.ringMesh.visible = true;
+      entity.faceMaterial.opacity = 0.12 + proxBoost * 0.4;
       entity.badgeSprite.visible = entity.hovered;
     } else {
       entity.edgeMaterial.color.setHex(pal.edgeIdle);
       entity.faceMaterial.color.setHex(pal.faceIdle);
-      entity.faceMaterial.opacity = 0.11;
-      entity.ringMesh.visible = false;
+      entity.faceMaterial.opacity = 0.09;
       entity.badgeSprite.visible = false;
     }
 
@@ -593,7 +597,7 @@ export function createHoloScene(
     const faceMaterial = new THREE.MeshPhongMaterial({
       color: pal.faceActive,
       transparent: true,
-      opacity: 0.17,
+      opacity: 0.13,
       side: THREE.DoubleSide,
       depthWrite: false,
       shininess: 60,
@@ -603,10 +607,14 @@ export function createHoloScene(
     hitMesh.userData.shapeId = id;
     body.add(hitMesh);
 
-    const edgeGeom =
-      kind === 'sphere'
-        ? new THREE.WireframeGeometry(new THREE.SphereGeometry(0.725, 12, 8))
-        : new THREE.EdgesGeometry(meshGeom, 12);
+    let edgeGeom: THREE.BufferGeometry;
+    if (kind === 'sphere') {
+      const wireSrc = new THREE.SphereGeometry(0.725, 12, 8);
+      edgeGeom = new THREE.WireframeGeometry(wireSrc);
+      wireSrc.dispose();
+    } else {
+      edgeGeom = new THREE.EdgesGeometry(meshGeom, 12);
+    }
     geometries.push(edgeGeom);
     const edgeMaterial = new THREE.LineBasicMaterial({ color: pal.edgeActive });
     materials.push(edgeMaterial);
@@ -614,9 +622,6 @@ export function createHoloScene(
 
     const vertexDotMaterial = new THREE.MeshBasicMaterial({ color: pal.vertexDot });
     materials.push(vertexDotMaterial);
-    const vertexLabelsGroup = new THREE.Group();
-    vertexLabelsGroup.visible = vertexLabelsVisible;
-    body.add(vertexLabelsGroup);
 
     const vertexLabels: VertexLabelEntry[] = [];
     for (const v of buildShapeVertices(kind)) {
@@ -624,24 +629,22 @@ export function createHoloScene(
       dotMesh.position.copy(v.pos);
       body.add(dotMesh);
 
-      const tex = createVertexLabelTexture(v.name, pal.vertexText, pal.vertexHalo, pal.vertexRing);
-      const labelMat = new THREE.SpriteMaterial({
-        map: tex,
-        depthTest: false,
-        transparent: true,
+      const localPos = v.labelOffset
+        ? v.pos.clone().add(v.labelOffset)
+        : v.pos.clone().addScaledVector(v.pos.clone().normalize(), 0.17);
+      const el = document.createElement('span');
+      el.className = 'vertex-label';
+      el.textContent = v.name;
+      el.style.transform = 'translate3d(-999px, -999px, 0) translate(-50%, -50%)';
+      vertexLabelLayer.appendChild(el);
+      vertexLabels.push({
+        localPos,
+        el,
+        lastX: Number.NaN,
+        lastY: Number.NaN,
+        lastOpacity: 1,
+        visible: true,
       });
-      materials.push(labelMat);
-      const sprite = new THREE.Sprite(labelMat);
-      sprite.renderOrder = 10;
-      if (v.labelOffset) {
-        sprite.position.copy(v.pos).add(v.labelOffset);
-      } else {
-        const dir = v.pos.clone().normalize();
-        sprite.position.copy(v.pos).addScaledVector(dir, 0.17);
-      }
-      sprite.scale.set(0.32, 0.32, 1);
-      vertexLabelsGroup.add(sprite);
-      vertexLabels.push({ name: v.name, material: labelMat });
     }
 
     let rightAngleMaterial: THREE.LineBasicMaterial | null = null;
@@ -652,21 +655,6 @@ export function createHoloScene(
       materials.push(rightAngleMaterial);
       body.add(new THREE.LineSegments(raGeom, rightAngleMaterial));
     }
-
-    const ringGeom = new THREE.RingGeometry(0.78, 0.9, 48);
-    geometries.push(ringGeom);
-    const ringMaterial = new THREE.MeshBasicMaterial({
-      color: pal.ringActive,
-      transparent: true,
-      opacity: 0.72,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    materials.push(ringMaterial);
-    const ringMesh = new THREE.Mesh(ringGeom, ringMaterial);
-    ringMesh.rotation.x = Math.PI / 2;
-    ringMesh.position.y = -0.92;
-    root.add(ringMesh);
 
     const orbGeom = new THREE.SphereGeometry(0.085, 16, 16);
     geometries.push(orbGeom);
@@ -721,10 +709,7 @@ export function createHoloScene(
       edgeMaterial,
       vertexDotMaterial,
       rightAngleMaterial,
-      vertexLabelsGroup,
       vertexLabels,
-      ringMesh,
-      ringMaterial,
       contactOrb,
       contactOrbMaterial,
       shadowMesh,
@@ -739,7 +724,15 @@ export function createHoloScene(
       velocity: new THREE.Vector3(),
       quaternion: defaultQuat.clone(),
       targetQuaternion: defaultQuat.clone(),
+      snapTargetQuat: defaultQuat.clone(),
       angularVelocity: new THREE.Vector2(),
+      pointerRotateUntilMs: 0,
+      lastRotateSpeedRadS: 0,
+      lastRotateAtMs: 0,
+      accumRotateRad: 0,
+      snapArmed: false,
+      snapping: false,
+      snappedPresetId: null,
       hasGrabAnchor: false,
       grabPulse: 0,
       proximity: 0,
@@ -751,7 +744,6 @@ export function createHoloScene(
     };
     entities.push(entity);
     setActive(id);
-    emitSnapshot();
     return { id, kind, label };
   };
 
@@ -760,7 +752,7 @@ export function createHoloScene(
     scene.remove(entity.shadowMesh);
     entity.badgeMaterial.map?.dispose();
     for (const v of entity.vertexLabels) {
-      v.material.map?.dispose();
+      v.el.remove();
     }
     for (const g of entity.geometries) {
       g.dispose();
@@ -780,6 +772,9 @@ export function createHoloScene(
     }
     const removed = entities.splice(idx, 1)[0];
     if (removed) {
+      if (gestureRotatingId === removed.id) {
+        gestureRotatingId = null;
+      }
       disposeEntity(removed);
     }
     if (hoveredId === activeId) {
@@ -799,12 +794,21 @@ export function createHoloScene(
       entity.targetPosition.set(slot[0], slot[1], 0);
       entity.velocity.set(0, 0, 0);
       entity.targetQuaternion.copy(defaultQuat);
+      entity.snapTargetQuat.copy(defaultQuat);
       entity.angularVelocity.set(0, 0);
+      entity.pointerRotateUntilMs = 0;
+      entity.lastRotateSpeedRadS = 0;
+      entity.lastRotateAtMs = 0;
+      entity.accumRotateRad = 0;
+      entity.snapArmed = false;
+      entity.snapping = false;
+      entity.snappedPresetId = null;
       entity.targetScale = 1;
       entity.grabbed = false;
       entity.hasGrabAnchor = false;
       entity.contactOrb.visible = false;
     });
+    onViewSnap?.(null);
   };
 
   const rotateEntityByDrag = (
@@ -812,14 +816,38 @@ export function createHoloScene(
     dx: number,
     dy: number,
     radPerUnit: number,
-  ): void => {
+  ): number => {
     const len = Math.hypot(dx, dy);
     if (len <= 0) {
+      return 0;
+    }
+    const angleRad = len * radPerUnit;
+    trackAxis.set(dy / len, dx / len, 0);
+    deltaQuat.setFromAxisAngle(trackAxis, angleRad);
+    entity.targetQuaternion.premultiply(deltaQuat).normalize();
+    return angleRad;
+  };
+
+  const recordEntityRotateStep = (entity: ShapeEntity, stepRad: number, sampleNowMs: number): void => {
+    if (entity.lastRotateAtMs <= 0 || sampleNowMs - entity.lastRotateAtMs > ROTATE_SPEED_DECAY_MS) {
+      entity.lastRotateSpeedRadS = 0;
+      entity.accumRotateRad = 0;
+      entity.lastRotateAtMs = sampleNowMs;
       return;
     }
-    trackAxis.set(dy / len, dx / len, 0);
-    deltaQuat.setFromAxisAngle(trackAxis, len * radPerUnit);
-    entity.targetQuaternion.premultiply(deltaQuat).normalize();
+    entity.accumRotateRad += stepRad;
+    const dtSec = (sampleNowMs - entity.lastRotateAtMs) / 1000;
+    if (dtSec < ROTATE_SPEED_MIN_DT_SEC) {
+      return;
+    }
+    const instSpeed = entity.accumRotateRad / dtSec;
+    entity.lastRotateSpeedRadS =
+      entity.lastRotateSpeedRadS > 0
+        ? entity.lastRotateSpeedRadS * (1 - ROTATE_SPEED_EMA_ALPHA) +
+          instSpeed * ROTATE_SPEED_EMA_ALPHA
+        : instSpeed;
+    entity.accumRotateRad = 0;
+    entity.lastRotateAtMs = sampleNowMs;
   };
 
   const rebuildFloorGrid = (): void => {
@@ -842,11 +870,14 @@ export function createHoloScene(
   };
 
   const resize = (): void => {
-    const width = Math.max(1, container.clientWidth);
-    const height = Math.max(1, container.clientHeight);
-    camera.aspect = width / height;
+    viewportWidth = Math.max(1, container.clientWidth);
+    viewportHeight = Math.max(1, container.clientHeight);
+    camera.aspect = viewportWidth / viewportHeight;
     camera.updateProjectionMatrix();
-    renderer.setSize(width, height, false);
+    const vFovRad = (CAMERA_FOV_DEG * Math.PI) / 180;
+    visibleHalfH = Math.tan(vFovRad / 2) * CAMERA_Z;
+    visibleHalfW = visibleHalfH * Math.max(0.5, camera.aspect);
+    renderer.setSize(viewportWidth, viewportHeight, false);
   };
   resize();
 
@@ -859,11 +890,15 @@ export function createHoloScene(
     }
     rafId = requestAnimationFrame(tick);
 
-    // Chạy hook nhận tay & vẽ khung tay trong CÙNG 1 vòng rAF duy nhất để đồng bộ 0 độ trễ pha.
-    frameHook?.(nowMs);
-
     const dt = Math.min(MAX_DT_SEC, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
     lastFrameMs = nowMs;
+    const reduceMotion = reducedMotionQuery.matches;
+
+    // Pha 1: Chạy hook nhận diện tay / đẩy frame trước khi dựng tay 3D.
+    frameHook?.(nowMs);
+
+    // Pha 2: Cập nhật bàn tay 3D đúng 1 lần duy nhất mỗi frame rAF cho cả Worker và Main.
+    handRenderer.update(nowMs, dt, camera, reduceMotion);
 
     fpsFrames += 1;
     if (nowMs - fpsWindowStart >= FPS_WINDOW_MS) {
@@ -872,14 +907,22 @@ export function createHoloScene(
       fpsWindowStart = nowMs;
     }
 
-    const reduceMotion = reducedMotionQuery.matches;
     const posAlpha = reduceMotion ? 1 : 1 - Math.exp(-POS_DAMPING * dt);
     const rotAlpha = reduceMotion ? 1 : 1 - Math.exp(-ROT_DAMPING * dt);
     const scaleAlpha = reduceMotion ? 1 : 1 - Math.exp(-SCALE_DAMPING * dt);
-    const { halfW, halfH } = getVisibleHalfExtents();
-    const limitX = Math.max(0.8, halfW - BOUNDARY_MARGIN);
-    const limitY = Math.max(0.7, halfH - BOUNDARY_MARGIN);
-    const timeSec = nowMs / 1000;
+    const limitX = Math.max(0.8, visibleHalfW - BOUNDARY_MARGIN);
+    const limitY = Math.max(0.7, visibleHalfH - BOUNDARY_MARGIN);
+
+    let manipulatedId: ObjectId | null = gestureRotatingId;
+    if (manipulatedId === null) {
+      for (const entity of entities) {
+        if (entity.grabbed || nowMs < entity.pointerRotateUntilMs) {
+          manipulatedId = entity.id;
+          break;
+        }
+      }
+    }
+    const shouldDimOtherLabels = entities.length > 1 && manipulatedId !== null;
 
     for (const entity of entities) {
       if (!reduceMotion && entity.velocity.lengthSq() > SLIDE_STOP_EPSILON * SLIDE_STOP_EPSILON) {
@@ -913,10 +956,70 @@ export function createHoloScene(
         entity.angularVelocity.set(0, 0);
       }
 
+      const isActivelyRotated =
+        gestureRotatingId === entity.id || nowMs < entity.pointerRotateUntilMs || entity.grabbed;
+      if (!isActivelyRotated && entity.snapArmed) {
+        const spinSpeed = entity.angularVelocity.length();
+        if (spinSpeed <= SPIN_STOP_EPSILON) {
+          const checkNowMs = performance.now();
+          const releaseSpeed =
+            checkNowMs - entity.lastRotateAtMs > ROTATE_SPEED_DECAY_MS
+              ? 0
+              : entity.lastRotateSpeedRadS;
+          if (!shouldAllowMagneticViewSnap(releaseSpeed)) {
+            entity.snapArmed = false;
+          } else {
+            probeQuat.x = entity.targetQuaternion.x;
+            probeQuat.y = entity.targetQuaternion.y;
+            probeQuat.z = entity.targetQuaternion.z;
+            probeQuat.w = entity.targetQuaternion.w;
+            const match = findMagneticViewSnap(
+              probeQuat,
+              SGK_VIEW_PRESETS,
+              VIEW_SNAP_THRESHOLD_DEG,
+            );
+            if (match !== null) {
+              entity.angularVelocity.set(0, 0);
+              entity.snapTargetQuat.set(
+                match.quaternion.x,
+                match.quaternion.y,
+                match.quaternion.z,
+                match.quaternion.w,
+              );
+              entity.snapping = true;
+              entity.snapArmed = false;
+              if (entity.snappedPresetId !== match.preset.id) {
+                entity.snappedPresetId = match.preset.id;
+                onViewSnap?.({
+                  shapeId: entity.id,
+                  shapeLabel: entity.label,
+                  presetId: match.preset.id,
+                  presetLabel: match.preset.label,
+                  angleDeg: match.angleDeg,
+                });
+              }
+            } else {
+              entity.snapArmed = false;
+            }
+          }
+        }
+      }
+
       entity.position.lerp(entity.targetPosition, posAlpha);
       entity.root.position.copy(entity.position);
 
-      entity.quaternion.slerp(entity.targetQuaternion, rotAlpha);
+      if (entity.snapping) {
+        const snapAlpha = reduceMotion ? 1 : 1 - Math.exp(-SNAP_SLERP_DAMPING * dt);
+        entity.targetQuaternion.slerp(entity.snapTargetQuat, snapAlpha);
+        entity.quaternion.slerp(entity.snapTargetQuat, snapAlpha);
+        if (1 - Math.abs(entity.quaternion.dot(entity.snapTargetQuat)) < 1e-6) {
+          entity.quaternion.copy(entity.snapTargetQuat);
+          entity.targetQuaternion.copy(entity.snapTargetQuat);
+          entity.snapping = false;
+        }
+      } else {
+        entity.quaternion.slerp(entity.targetQuaternion, rotAlpha);
+      }
       entity.body.quaternion.copy(entity.quaternion);
 
       if (entity.grabPulse > 0.005) {
@@ -942,8 +1045,56 @@ export function createHoloScene(
         entity.proximity = 0;
       }
 
-      updateEntityVisuals(entity, timeSec);
+      const isManipulated = isActivelyRotated;
+      updateEntityVisuals(entity, isManipulated);
+
+      if (vertexLabelsVisible && viewportWidth > 0 && viewportHeight > 0) {
+        const targetOpacity =
+          shouldDimOtherLabels && entity.id !== manipulatedId ? INACTIVE_VERTEX_LABEL_OPACITY : 1;
+        for (const lbl of entity.vertexLabels) {
+          vertexWorldVec
+            .copy(lbl.localPos)
+            .applyQuaternion(entity.quaternion)
+            .multiplyScalar(visualScale)
+            .add(entity.position)
+            .project(camera);
+          if (vertexWorldVec.z < -1 || vertexWorldVec.z > 1) {
+            if (lbl.visible) {
+              lbl.el.style.display = 'none';
+              lbl.visible = false;
+            }
+            continue;
+          }
+          if (!lbl.visible) {
+            lbl.el.style.display = '';
+            lbl.visible = true;
+          }
+          const px = (vertexWorldVec.x * 0.5 + 0.5) * viewportWidth;
+          const py = (-vertexWorldVec.y * 0.5 + 0.5) * viewportHeight;
+          if (
+            !Number.isFinite(lbl.lastX) ||
+            Math.abs(px - lbl.lastX) >= VERTEX_LABEL_DIRTY_PX ||
+            Math.abs(py - lbl.lastY) >= VERTEX_LABEL_DIRTY_PX
+          ) {
+            lbl.el.style.transform =
+              'translate3d(' +
+              px.toFixed(1) +
+              'px, ' +
+              py.toFixed(1) +
+              'px, 0) translate(-50%, -50%)';
+            lbl.lastX = px;
+            lbl.lastY = py;
+          }
+          if (Math.abs(targetOpacity - lbl.lastOpacity) > 0.01) {
+            lbl.el.style.opacity = String(targetOpacity);
+            lbl.lastOpacity = targetOpacity;
+          }
+        }
+      }
     }
+
+    // Pha 4: Vẽ HUD 2D sau khi cả tay 3D lẫn vị trí hình 3D đã cập nhật trong cùng frame.
+    afterHandHook?.(nowMs);
 
     renderer.render(scene, camera);
   };
@@ -951,6 +1102,7 @@ export function createHoloScene(
   addShape('pyramid');
   addShape('cube');
   setActive(entities[0]?.id ?? null);
+  handRenderer.warmUp(renderer, camera);
 
   rafId = requestAnimationFrame(tick);
 
@@ -969,6 +1121,28 @@ export function createHoloScene(
       pointerHint = point;
     },
 
+    setRotationSession(targetId: ObjectId | null): void {
+      gestureRotatingId = targetId;
+      if (targetId !== null) {
+        const entity = entities.find((e) => e.id === targetId);
+        if (entity) {
+          entity.snapping = false;
+        }
+      }
+    },
+
+    setHandFrame(input: HandFrameBufferInput | null): void {
+      handRenderer.setHandFrame(input);
+    },
+
+    setArCameraMode(active: boolean): void {
+      handRenderer.setArCameraMode(active);
+    },
+
+    getHandTelemetry(): RenderedHandTelemetry {
+      return handRenderer.getTelemetry();
+    },
+
     setStudioFloorVisible(visible: boolean): void {
       floorVisible = visible;
       floorGrid.visible = visible;
@@ -976,13 +1150,15 @@ export function createHoloScene(
 
     setVertexLabelsVisible(visible: boolean): void {
       vertexLabelsVisible = visible;
-      for (const entity of entities) {
-        entity.vertexLabelsGroup.visible = visible;
-      }
+      vertexLabelLayer.style.display = visible ? '' : 'none';
     },
 
-    setFrameHook(hook: ((nowMs: number) => void) | null): void {
-      frameHook = hook;
+    setFrameHook(
+      beforeHandHook: ((nowMs: number) => void) | null,
+      nextAfterHandHook?: ((nowMs: number) => void) | null,
+    ): void {
+      frameHook = beforeHandHook;
+      afterHandHook = nextAfterHandHook ?? null;
     },
 
     pickAtClientPoint(clientX: number, clientY: number): ObjectId | null {
@@ -1025,7 +1201,20 @@ export function createHoloScene(
         return null;
       }
       projVec.copy(entity.position).project(camera);
-      return { x: (projVec.x + 1) / 2, y: (1 - projVec.y) / 2 };
+      activeCenterBuf.x = (projVec.x + 1) / 2;
+      activeCenterBuf.y = (1 - projVec.y) / 2;
+      return activeCenterBuf;
+    },
+
+    getScreenCenter(id: ObjectId | null | undefined): ScreenPoint | null {
+      const entity = findEntity(id);
+      if (!entity) {
+        return null;
+      }
+      projVec.copy(entity.position).project(camera);
+      screenCenterBuf.x = (projVec.x + 1) / 2;
+      screenCenterBuf.y = (1 - projVec.y) / 2;
+      return screenCenterBuf;
     },
 
     applyCommand(cmd: Command): void {
@@ -1046,7 +1235,7 @@ export function createHoloScene(
             entity.angularVelocity.set(0, 0);
             const firstPt = cmd.points[0];
             if (firstPt) {
-              const worldPt = screenToWorldAtZ0(firstPt);
+              const worldPt = screenToWorldAtZ0(firstPt, tempWorldVec);
               entity.grabOffset.copy(entity.position).sub(worldPt);
               entity.hasGrabAnchor = true;
 
@@ -1054,7 +1243,8 @@ export function createHoloScene(
               raycaster.setFromCamera(ndcVec, camera);
               const hit = raycaster.intersectObject(entity.hitMesh, false)[0];
               if (hit) {
-                entity.contactOrb.position.copy(entity.body.worldToLocal(hit.point.clone()));
+                tempWorldVec.copy(hit.point);
+                entity.contactOrb.position.copy(entity.body.worldToLocal(tempWorldVec));
                 entity.contactOrb.visible = true;
               }
             }
@@ -1062,11 +1252,27 @@ export function createHoloScene(
           return;
         }
         case 'release': {
+          const releaseNowMs = performance.now();
           for (const e of entities) {
             if (!cmd.id || e.id === cmd.id) {
               e.grabbed = false;
               e.hasGrabAnchor = false;
               e.contactOrb.visible = false;
+              e.pointerRotateUntilMs = 0;
+              e.accumRotateRad = 0;
+              if (cmd.releaseSpeed !== undefined) {
+                if (!shouldAllowMagneticViewSnap(cmd.releaseSpeed)) {
+                  e.snapArmed = false;
+                  e.snapping = false;
+                }
+              } else if (
+                e.angularVelocity.length() > SPIN_STOP_EPSILON ||
+                (releaseNowMs - e.lastRotateAtMs <= ROTATE_SPEED_DECAY_MS &&
+                  !shouldAllowMagneticViewSnap(e.lastRotateSpeedRadS))
+              ) {
+                e.snapArmed = false;
+                e.snapping = false;
+              }
             }
           }
           return;
@@ -1076,16 +1282,15 @@ export function createHoloScene(
           if (entity) {
             entity.velocity.set(0, 0, 0);
             if (cmd.to && entity.hasGrabAnchor) {
-              const worldTo = screenToWorldAtZ0(cmd.to);
+              const worldTo = screenToWorldAtZ0(cmd.to, tempWorldVec);
               entity.targetPosition.set(
                 worldTo.x + entity.grabOffset.x,
                 worldTo.y + entity.grabOffset.y,
                 0,
               );
             } else {
-              const { wx, wy } = screenDeltaToWorld(cmd.dx, cmd.dy);
-              entity.targetPosition.x += wx;
-              entity.targetPosition.y += wy;
+              entity.targetPosition.x += screenDeltaToWorldX(cmd.dx);
+              entity.targetPosition.y += screenDeltaToWorldY(cmd.dy);
             }
           }
           return;
@@ -1096,9 +1301,12 @@ export function createHoloScene(
             entity.grabbed = false;
             entity.hasGrabAnchor = false;
             entity.contactOrb.visible = false;
-            const { wx, wy } = screenDeltaToWorld(cmd.vx, cmd.vy);
             entity.velocity
-              .set(wx * FLICK_WORLD_GAIN, wy * FLICK_WORLD_GAIN, 0)
+              .set(
+                screenDeltaToWorldX(cmd.vx) * FLICK_WORLD_GAIN,
+                screenDeltaToWorldY(cmd.vy) * FLICK_WORLD_GAIN,
+                0,
+              )
               .clampLength(0, MAX_SLIDE_SPEED);
           }
           return;
@@ -1107,13 +1315,26 @@ export function createHoloScene(
           const entity = findEntity(cmd.id);
           if (entity) {
             entity.angularVelocity.set(0, 0);
-            rotateEntityByDrag(entity, cmd.dx, cmd.dy, ROTATE_GAIN_RAD);
+            entity.snapArmed = true;
+            entity.snapping = false;
+            if (entity.snappedPresetId !== null) {
+              entity.snappedPresetId = null;
+              onViewSnap?.(null);
+            }
+            const sampleNowMs = performance.now();
+            if (gestureRotatingId === null) {
+              entity.pointerRotateUntilMs = lastFrameMs + POINTER_ROTATE_HOLD_MS;
+            }
+            const stepRad = rotateEntityByDrag(entity, cmd.dx, cmd.dy, ROTATE_GAIN_RAD);
+            recordEntityRotateStep(entity, stepRad, sampleNowMs);
           }
           return;
         }
         case 'spin': {
           const entity = findEntity(cmd.id);
           if (entity && !reducedMotionQuery.matches) {
+            entity.snapArmed = false;
+            entity.snapping = false;
             entity.angularVelocity
               .set(cmd.velocity, cmd.velocityY ?? 0)
               .multiplyScalar(SPIN_GAIN_RAD_S)
@@ -1126,15 +1347,22 @@ export function createHoloScene(
           if (entity) {
             entity.velocity.set(0, 0, 0);
             entity.angularVelocity.set(0, 0);
+            entity.snapArmed = true;
+            entity.snapping = false;
+            if (entity.snappedPresetId !== null) {
+              entity.snappedPresetId = null;
+              onViewSnap?.(null);
+            }
             const { x, y, z, w } = cmd.rotation;
+            const stepRad = 2 * Math.atan2(Math.hypot(x, y, z), Math.abs(w));
+            recordEntityRotateStep(entity, stepRad, performance.now());
             entity.targetQuaternion.premultiply(deltaQuat.set(x, y, z, w)).normalize();
             entity.targetScale = Math.min(
               MAX_SCALE,
               Math.max(MIN_SCALE, entity.targetScale * cmd.factor),
             );
-            const { wx, wy } = screenDeltaToWorld(cmd.panX, cmd.panY);
-            entity.targetPosition.x += wx;
-            entity.targetPosition.y += wy;
+            entity.targetPosition.x += screenDeltaToWorldX(cmd.panX);
+            entity.targetPosition.y += screenDeltaToWorldY(cmd.panY);
           }
           return;
         }
@@ -1153,6 +1381,8 @@ export function createHoloScene(
             if (!cmd.id || e.id === cmd.id) {
               e.velocity.set(0, 0, 0);
               e.angularVelocity.set(0, 0);
+              e.snapArmed = false;
+              e.snapping = false;
               e.targetPosition.copy(e.position);
               e.targetQuaternion.copy(e.quaternion);
             }
@@ -1166,21 +1396,12 @@ export function createHoloScene(
 
     setTheme(nextTheme: ViewportTheme): void {
       theme = nextTheme;
+      handRenderer.setTheme(nextTheme);
       rebuildFloorGrid();
       const pal = THEME_PALETTE[theme];
       for (const entity of entities) {
         entity.vertexDotMaterial.color.setHex(pal.vertexDot);
         entity.rightAngleMaterial?.color.setHex(pal.rightAngle);
-        for (const v of entity.vertexLabels) {
-          v.material.map?.dispose();
-          v.material.map = createVertexLabelTexture(
-            v.name,
-            pal.vertexText,
-            pal.vertexHalo,
-            pal.vertexRing,
-          );
-          v.material.needsUpdate = true;
-        }
         entity.badgeMaterial.map?.dispose();
         entity.badgeMaterial.map = createBadgeTexture(
           entity.label,
@@ -1198,12 +1419,15 @@ export function createHoloScene(
           e.velocity.lengthSq() > SLIDE_STOP_EPSILON * SLIDE_STOP_EPSILON ||
           e.angularVelocity.length() > SPIN_STOP_EPSILON,
       );
-      return { fps: measuredFps, activeMoving };
+      metricsBuf.fps = measuredFps;
+      metricsBuf.activeMoving = activeMoving;
+      return metricsBuf;
     },
 
     dispose(): void {
       dead = true;
       frameHook = null;
+      afterHandHook = null;
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       for (const entity of entities) {
@@ -1220,6 +1444,7 @@ export function createHoloScene(
       sharedShadowGeom.dispose();
       sharedShadowTexture.dispose();
       sharedVertexDotGeom.dispose();
+      handRenderer.dispose();
       renderer.dispose();
       container.replaceChildren();
     },

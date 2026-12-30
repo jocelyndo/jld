@@ -1,19 +1,54 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import {
+  computeScaledSize,
+  createGpuSlowGuardState,
+  evaluateGpuSlowGuard,
+  formatDelegateLabel,
+  GPU_SLOW_CONSECUTIVE_LIMIT,
+  GPU_SLOW_THRESHOLD_MS,
+  hasHudMetricsChanged,
+  INPUT_SIZE_BALANCED_PX,
+  INPUT_SIZE_COMPACT_PX,
+  INPUT_SIZE_FAST_PX,
+  resetGpuSlowGuardState,
+  WORKER_DISPOSE_TIMEOUT_MS,
+  WORKER_INPUT_HEIGHT_PX,
+  WORKER_INPUT_WIDTH_PX,
+  type DelegatePreference,
+  type GpuSlowGuardState,
+  type InputSizeOption,
+  type LandmarkerDelegate,
+  type ScaledDimensions,
+} from './delegate-guard';
 
-export type LandmarkerDelegate = 'GPU' | 'CPU';
-export type DelegatePreference = 'AUTO' | 'GPU' | 'CPU';
+export {
+  computeScaledSize,
+  createGpuSlowGuardState,
+  evaluateGpuSlowGuard,
+  formatDelegateLabel,
+  GPU_SLOW_CONSECUTIVE_LIMIT,
+  GPU_SLOW_THRESHOLD_MS,
+  hasHudMetricsChanged,
+  INPUT_SIZE_BALANCED_PX,
+  INPUT_SIZE_COMPACT_PX,
+  INPUT_SIZE_FAST_PX,
+  resetGpuSlowGuardState,
+  WORKER_DISPOSE_TIMEOUT_MS,
+  WORKER_INPUT_HEIGHT_PX,
+  WORKER_INPUT_WIDTH_PX,
+  type DelegatePreference,
+  type GpuSlowGuardState,
+  type InputSizeOption,
+  type LandmarkerDelegate,
+  type ScaledDimensions,
+};
+
 export type HandCountOption = 1 | 2;
-export type InputSizeOption = 256 | 384;
 
 export interface Point2D {
   readonly x: number;
   readonly y: number;
-}
-
-export interface ScaledDimensions {
-  readonly width: number;
-  readonly height: number;
 }
 
 export interface ErrorParts {
@@ -33,10 +68,6 @@ export interface LandmarkerHandle {
   readonly delegate: LandmarkerDelegate;
   readonly fallbackReason?: string;
 }
-
-export const INPUT_SIZE_FAST_PX: InputSizeOption = 256;
-export const INPUT_SIZE_BALANCED_PX: InputSizeOption = 384;
-const MIN_EVEN_DIMENSION_PX = 2;
 
 export const HAND_CONNECTIONS: readonly (readonly [number, number])[] = [
   [0, 1],
@@ -85,62 +116,116 @@ export function formatErrorDetail(err: unknown): string {
   return parts.name + ': ' + parts.message;
 }
 
-export function computeScaledSize(
-  srcWidth: number,
-  srcHeight: number,
-  maxSide: number,
-): ScaledDimensions {
-  if (srcWidth <= 0 || srcHeight <= 0) {
-    return { width: maxSide, height: maxSide };
+export class CpuFallbackRequiredError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(reason);
+    this.name = 'CpuFallbackRequiredError';
+    this.reason = reason;
   }
-  const longest = Math.max(srcWidth, srcHeight);
-  if (longest <= maxSide) {
-    return { width: Math.round(srcWidth), height: Math.round(srcHeight) };
-  }
-  const ratio = maxSide / longest;
-  const width = Math.max(MIN_EVEN_DIMENSION_PX, Math.round((srcWidth * ratio) / 2) * 2);
-  const height = Math.max(MIN_EVEN_DIMENSION_PX, Math.round((srcHeight * ratio) / 2) * 2);
-  return { width, height };
 }
 
-function probeWebGL2(inWorker: boolean): boolean {
+export interface LandmarkerRuntimeDeps {
+  readonly forVisionTasks: typeof FilesetResolver.forVisionTasks;
+  readonly createFromOptions: typeof HandLandmarker.createFromOptions;
+  readonly probeWebGL2?: () => boolean;
+}
+
+export interface TerminableWorker {
+  onmessage: ((event: MessageEvent<unknown>) => void) | null;
+  onerror: ((event: ErrorEvent) => void) | null;
+  postMessage(message: unknown): void;
+  terminate(): void;
+}
+
+let moduleCreateAttempted = false;
+
+export function resetModuleLandmarkerGuardForTests(): void {
+  moduleCreateAttempted = false;
+}
+
+export function probeWebGL2(): boolean {
   try {
-    if (inWorker) {
-      if (typeof OffscreenCanvas === 'undefined') {
-        return false;
-      }
-      const canvas = new OffscreenCanvas(1, 1);
-      const gl = canvas.getContext('webgl2');
-      if (!gl) {
-        return false;
-      }
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
-      return true;
+    if (typeof WebGL2RenderingContext === 'undefined') {
+      return false;
     }
     if (typeof document === 'undefined') {
-      return false;
+      return (
+        typeof OffscreenCanvas !== 'undefined' &&
+        typeof OffscreenCanvas.prototype.getContext === 'function'
+      );
     }
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2');
-    if (!gl) {
-      return false;
-    }
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return true;
+    return typeof document.createElement === 'function';
   } catch (err: unknown) {
     void err;
     return false;
   }
 }
 
+export function disposeAndTerminateWorker(
+  worker: TerminableWorker | undefined,
+  timeoutMs = WORKER_DISPOSE_TIMEOUT_MS,
+): Promise<void> {
+  if (!worker) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      globalThis.clearTimeout(timer);
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.terminate();
+      resolve();
+    };
+    const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : WORKER_DISPOSE_TIMEOUT_MS;
+    const timer = globalThis.setTimeout(finish, safeTimeout);
+    worker.onmessage = (event: MessageEvent<unknown>) => {
+      if (
+        typeof event.data === 'object' &&
+        event.data !== null &&
+        'type' in event.data &&
+        (event.data as { readonly type?: unknown }).type === 'disposed'
+      ) {
+        finish();
+      }
+    };
+    worker.onerror = () => {
+      finish();
+    };
+    try {
+      worker.postMessage({ type: 'dispose' });
+    } catch {
+      finish();
+    }
+  });
+}
+
 export async function createLandmarker(
   options: CreateLandmarkerOptions,
+  deps?: LandmarkerRuntimeDeps,
 ): Promise<LandmarkerHandle> {
-  const files = await FilesetResolver.forVisionTasks(options.origin + '/wasm', options.isModule);
+  if (options.isModule) {
+    if (moduleCreateAttempted) {
+      throw new Error('Bất biến P0-1: Mỗi ES Module Worker chỉ được gọi createLandmarker tối đa 1 lần');
+    }
+    moduleCreateAttempted = true;
+  }
+
+  const resolveFiles = deps?.forVisionTasks ?? FilesetResolver.forVisionTasks;
+  const createModel = deps?.createFromOptions ?? HandLandmarker.createFromOptions;
+  const checkWebGL2 = deps?.probeWebGL2 ?? probeWebGL2;
+
+  const files = await resolveFiles(options.origin + '/wasm', options.isModule);
   const modelAssetPath = options.origin + '/models/hand_landmarker.task';
 
   if (options.delegatePreference === 'CPU') {
-    const cpuModel = await HandLandmarker.createFromOptions(files, {
+    const cpuModel = await createModel(files, {
       baseOptions: { modelAssetPath, delegate: 'CPU' },
       runningMode: 'VIDEO',
       numHands: options.numHands,
@@ -149,11 +234,11 @@ export async function createLandmarker(
   }
 
   let fallbackReason: string | undefined;
-  const shouldTryGpu = options.delegatePreference === 'GPU' || probeWebGL2(options.isModule);
+  const shouldTryGpu = options.delegatePreference === 'GPU' || checkWebGL2();
 
   if (shouldTryGpu) {
     try {
-      const gpuModel = await HandLandmarker.createFromOptions(files, {
+      const gpuModel = await createModel(files, {
         baseOptions: { modelAssetPath, delegate: 'GPU' },
         runningMode: 'VIDEO',
         numHands: options.numHands,
@@ -161,12 +246,15 @@ export async function createLandmarker(
       return { model: gpuModel, delegate: 'GPU' };
     } catch (err: unknown) {
       fallbackReason = formatErrorDetail(err);
+      if (options.isModule) {
+        throw new CpuFallbackRequiredError(fallbackReason);
+      }
     }
   } else {
     fallbackReason = 'WebGL2 không khả dụng trong ngữ cảnh hiện tại';
   }
 
-  const cpuModel = await HandLandmarker.createFromOptions(files, {
+  const cpuModel = await createModel(files, {
     baseOptions: { modelAssetPath, delegate: 'CPU' },
     runningMode: 'VIDEO',
     numHands: options.numHands,

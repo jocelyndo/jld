@@ -9,3 +9,4 @@
 - Cổng nghiệm thu bắt buộc sau khi sửa code: `pnpm check:all` đạt exit code 0.
 - Mọi thay đổi kiến trúc lớn phải cập nhật hoặc thêm ADR tương ứng trong `docs/decisions/`.
 - Cuối mỗi task, đề xuất sẵn 1 dòng commit message theo Conventional Commits (`feat(...)`, `fix(...)`, `perf(...)`, `chore(...)`, `docs(...)`).
+- Mọi tác vụ kiến trúc, tối ưu hiệu năng, CV/WebGL hoặc sửa lỗi đa tầng bắt buộc đọc và tuân thủ 5 bất biến trong docs/agents/PRINCIPAL_SPATIAL_PROMPT.md.

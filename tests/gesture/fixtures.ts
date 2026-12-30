@@ -6,6 +6,7 @@ import {
   type Command,
   type GestureMachineState,
   type HandFrame,
+  type InteractionMode,
   type ObjectId,
   type SceneTarget,
 } from '../../packages/gesture-engine/src/index';
@@ -159,6 +160,7 @@ export function makeFrame(
     readonly targets?: readonly SceneTarget[];
     readonly activeObjectId?: ObjectId | null;
     readonly actionLock?: ActionLock;
+    readonly interactionMode?: InteractionMode;
   },
 ): HandFrame {
   return {
@@ -170,6 +172,7 @@ export function makeFrame(
     targets: options?.targets,
     activeObjectId: options?.activeObjectId,
     actionLock: options?.actionLock,
+    interactionMode: options?.interactionMode,
   };
 }
 

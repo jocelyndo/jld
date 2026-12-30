@@ -24,6 +24,8 @@ export interface SceneTarget {
 
 export type ActionLock = 'auto' | 'move' | 'rotate' | 'zoom';
 
+export type InteractionMode = 'direct' | 'focus';
+
 export type HoloGestureKind =
   | 'idle'
   | 'hover'
@@ -42,7 +44,7 @@ export type Command =
   | { kind: 'rotate'; dx: number; dy: number; id?: ObjectId }
   | { kind: 'spin'; velocity: number; velocityY?: number; id?: ObjectId }
   | { kind: 'grab'; points: readonly ScreenPoint[]; id?: ObjectId }
-  | { kind: 'release'; id?: ObjectId }
+  | { kind: 'release'; id?: ObjectId; releaseSpeed?: number }
   | { kind: 'transform'; panX: number; panY: number; rotation: Quat; factor: number; id?: ObjectId }
   | { kind: 'brake'; id?: ObjectId }
   | { kind: 'zoom'; factor: number; id?: ObjectId }
@@ -62,6 +64,7 @@ export interface HandFrame {
   readonly targets?: readonly SceneTarget[];
   readonly activeObjectId?: ObjectId | null;
   readonly actionLock?: ActionLock;
+  readonly interactionMode?: InteractionMode;
 }
 
 export type GestureMode = 'explore' | 'construct' | 'cut_unfold' | 'play';
@@ -73,4 +76,6 @@ export interface GestureState {
   readonly dwellProgress?: number;
   readonly dwellTargetId?: ObjectId | null;
   readonly edgeOrbitActive?: boolean;
+  readonly activeTargetId?: ObjectId | null;
+  readonly lockout?: boolean;
 }
