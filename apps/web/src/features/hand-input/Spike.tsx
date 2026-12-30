@@ -16,10 +16,11 @@ import {
   computeScaledSize,
   createGpuSlowGuardState,
   createLandmarker,
-  disposeAndTerminateWorker,
+  decideMainRuntimeFailure,
   evaluateGpuSlowGuard,
   extractErrorParts,
   formatDelegateLabel,
+  formatErrorDetail,
   HAND_CONNECTIONS,
   INPUT_SIZE_BALANCED_PX,
   INPUT_SIZE_COMPACT_PX,
@@ -30,7 +31,7 @@ import {
   type LandmarkerHandle,
   type Point2D,
 } from './landmarker';
-import type { WorkerResponse } from './worker';
+import { createWorkerSupervisor, type WorkerSupervisor } from './worker-supervisor';
 
 type RunMode = 'off' | 'worker' | 'main';
 type StatusTone = 'idle' | 'loading' | 'ok' | 'error';
@@ -371,8 +372,9 @@ export function Spike() {
     const twoHandDeltaWindow: number[] = [];
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    let worker: Worker | undefined;
+    let supervisor: WorkerSupervisor | undefined;
     let mainHandle: LandmarkerHandle | undefined;
+    let mainCpuFallbackUsed = false;
     const mainGpuGuard = createGpuSlowGuardState();
 
     const alreadyStreaming = isStreamLive(streamRef.current);
@@ -423,9 +425,9 @@ export function Spike() {
       dead = true;
       cancelAnimationFrame(rafId);
       cancelVideoCallback();
-      const oldWorker = worker;
-      worker = undefined;
-      void disposeAndTerminateWorker(oldWorker);
+      const oldSupervisor = supervisor;
+      supervisor = undefined;
+      void oldSupervisor?.dispose();
       mainHandle?.model.close();
       mainHandle = undefined;
       stopCameraStream();
@@ -578,6 +580,10 @@ export function Spike() {
       }
 
       const video = videoRef.current;
+      const detectorBusy =
+        mode === 'worker'
+          ? !(supervisor !== undefined && supervisor.canAcceptFrame())
+          : busy || mainHandle === undefined;
       if (
         document.hidden ||
         recovering ||
@@ -587,7 +593,7 @@ export function Spike() {
         video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
         video.videoWidth === 0 ||
         video.videoHeight === 0 ||
-        busy
+        detectorBusy
       ) {
         return;
       }
@@ -618,6 +624,61 @@ export function Spike() {
           surface.ctx.drawImage(video, 0, 0, scaled.width, scaled.height);
         }
         const bitmapMs = performance.now() - captureStartedAt;
+        const recoverMainToCpu = (reason: string): void => {
+          const oldHandle = mainHandle;
+          mainHandle = undefined;
+          mainCpuFallbackUsed = true;
+          recovering = true;
+          busy = true;
+          autoCpuSessionRef.current = true;
+          try {
+            oldHandle?.model.close();
+          } catch {
+            // Bỏ qua lỗi khi đóng model GPU đã hỏng để giữ luồng camera sống.
+          }
+          setFallbackReason(reason);
+          setStatus({
+            tone: 'loading',
+            icon: '⏳',
+            text: 'Đang tối ưu sang CPU (WASM SIMD)…',
+          });
+          void createLandmarker({
+            origin: location.origin,
+            isModule: false,
+            numHands: maxHands,
+            delegatePreference: 'CPU',
+          })
+            .then((cpuHandle) => {
+              if (dead) {
+                cpuHandle.model.close();
+                return;
+              }
+              mainHandle = cpuHandle;
+              recovering = false;
+              busy = false;
+              const label = formatDelegateLabel('CPU', true);
+              lastDelegate = label;
+              setStatus({
+                tone: 'ok',
+                icon: '●',
+                text:
+                  'Đang chạy: ' +
+                  getModeLabel(mode) +
+                  ' · ' +
+                  label +
+                  ' · ' +
+                  String(inputMaxSide) +
+                  'px · ' +
+                  String(maxHands) +
+                  ' tay',
+              });
+            })
+            .catch((cpuErr: unknown) => {
+              if (!dead) {
+                failWithError('Lỗi chuyển dự phòng CPU luồng chính', cpuErr);
+              }
+            });
+        };
         try {
           const safeTimestamp = now > lastDetectTimestamp ? now : lastDetectTimestamp + 1;
           lastDetectTimestamp = safeTimestamp;
@@ -646,93 +707,46 @@ export function Spike() {
             handCount: hands.length,
           });
           if (decision.shouldFallbackToCpu) {
-            const oldHandle = mainHandle;
-            mainHandle = undefined;
-            recovering = true;
-            busy = true;
-            autoCpuSessionRef.current = true;
-            oldHandle.model.close();
-            setFallbackReason(decision.reason);
-            setStatus({
-              tone: 'loading',
-              icon: '⏳',
-              text: 'Đang tối ưu sang CPU (WASM SIMD)…',
-            });
-            void createLandmarker({
-              origin: location.origin,
-              isModule: false,
-              numHands: maxHands,
-              delegatePreference: 'CPU',
-            })
-              .then((cpuHandle) => {
-                if (dead) {
-                  cpuHandle.model.close();
-                  return;
-                }
-                mainHandle = cpuHandle;
-                recovering = false;
-                busy = false;
-                const label = formatDelegateLabel('CPU', true);
-                lastDelegate = label;
-                setStatus({
-                  tone: 'ok',
-                  icon: '●',
-                  text:
-                    'Đang chạy: ' +
-                    getModeLabel(mode) +
-                    ' · ' +
-                    label +
-                    ' · ' +
-                    String(inputMaxSide) +
-                    'px · ' +
-                    String(maxHands) +
-                    ' tay',
-                });
-              })
-              .catch((err: unknown) => {
-                if (!dead) {
-                  failWithError('Lỗi chuyển dự phòng CPU luồng chính', err);
-                }
-              });
+            recoverMainToCpu(decision.reason ?? 'GPU luồng chính chậm liên tiếp khi có tay');
           }
         } catch (err: unknown) {
+          const failureAction = mainHandle
+            ? decideMainRuntimeFailure({
+                currentDelegate: mainHandle.delegate,
+                alreadyRecoveredToCpu: mainCpuFallbackUsed,
+              })
+            : 'shutdown-camera';
+          if (failureAction === 'fallback-to-cpu' && mainHandle) {
+            recoverMainToCpu(formatErrorDetail(err));
+            return;
+          }
           failWithError('Lỗi suy luận luồng chính', err);
         }
         return;
       }
 
-      if (worker) {
-        busy = true;
-        const activeWorker = worker;
-        const captureStartedAt = performance.now();
-        createScaledBitmap(video, scaled.width, scaled.height)
-          .then((frame) => {
-            pendingBitmapMs = performance.now() - captureStartedAt;
-            let transferred = false;
-            try {
-              if (dead || recovering || activeWorker !== worker) {
-                busy = false;
+      if (supervisor) {
+        const captureToken = supervisor.beginFrameCapture();
+        if (captureToken !== null) {
+          const activeSupervisor = supervisor;
+          const captureStartedAt = performance.now();
+          createScaledBitmap(video, scaled.width, scaled.height)
+            .then((frame) => {
+              pendingBitmapMs = performance.now() - captureStartedAt;
+              if (dead || activeSupervisor !== supervisor) {
+                activeSupervisor.abortFrameCapture(captureToken);
+                frame.close();
                 return;
               }
-              activeWorker.postMessage({ type: 'frame', frame, t: captureStartedAt }, [frame]);
-              transferred = true;
-            } catch (err: unknown) {
-              busy = false;
+              activeSupervisor.sendCapturedFrame(captureToken, frame, captureStartedAt);
+            })
+            .catch((err: unknown) => {
+              activeSupervisor.abortFrameCapture(captureToken);
               if (!dead) {
-                failWithError('Lỗi gửi khung ảnh sang Web Worker', err);
+                failWithError('Lỗi tạo khung ảnh ImageBitmap', err);
               }
-            } finally {
-              if (!transferred) {
-                frame.close();
-              }
-            }
-          })
-          .catch((err: unknown) => {
-            busy = false;
-            if (!dead) {
-              failWithError('Lỗi tạo khung ảnh ImageBitmap', err);
-            }
-          });
+            });
+        }
       }
     };
 
@@ -809,115 +823,58 @@ export function Spike() {
         setStatus({ tone: 'loading', icon: '⏳', text: 'Đang tải mô hình MediaPipe…' });
       }
 
-      const initialPref: DelegatePreference =
-        delegatePref === 'AUTO' && autoCpuSessionRef.current ? 'CPU' : delegatePref;
-      const initialAutoFallback = delegatePref === 'AUTO' && autoCpuSessionRef.current;
+      const initialAutoFallback = delegatePref !== 'CPU' && autoCpuSessionRef.current;
+      const initialPref: DelegatePreference = initialAutoFallback ? 'CPU' : delegatePref;
 
       if (mode === 'worker') {
-        const launchWorker = (
-          pref: DelegatePreference,
-          isAutoFallback: boolean,
-          fallbackInfo?: string,
-        ): void => {
-          if (dead) {
-            return;
-          }
-          const nextWorker = new Worker(new URL('./worker.ts', import.meta.url), {
-            type: 'module',
-          });
-          worker = nextWorker;
-
-          const respawnCpuWorker = async (reason: string): Promise<void> => {
-            if (dead || worker !== nextWorker) {
+        const nextSupervisor = createWorkerSupervisor({
+          origin: location.origin,
+          numHands: maxHands,
+          initialPreference: initialPref,
+          initialAutoFallback,
+          spawnWorker: () =>
+            new Worker(new URL('./worker.ts', import.meta.url), {
+              type: 'module',
+            }),
+          onRecovering: ({ reason }) => {
+            if (dead) {
               return;
             }
             recovering = true;
-            busy = false;
             autoCpuSessionRef.current = true;
-            worker = undefined;
             setFallbackReason(reason);
             setStatus({
               tone: 'loading',
               icon: '⏳',
               text: 'Đang tối ưu sang CPU (WASM SIMD)…',
             });
-            await disposeAndTerminateWorker(nextWorker);
-            if (dead) {
-              return;
-            }
-            launchWorker('CPU', true, reason);
-          };
-
-          nextWorker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-            if (dead || worker !== nextWorker) {
-              return;
-            }
-            const data = event.data;
-            if (data.type === 'disposed') {
-              return;
-            }
-            if (data.type === 'dropped') {
-              busy = false;
-              return;
-            }
-            if (data.type === 'request-cpu-fallback') {
-              void respawnCpuWorker(data.reason);
-              return;
-            }
-            if (data.type === 'error') {
-              busy = false;
-              if (pref !== 'CPU') {
-                void respawnCpuWorker(data.errorName + ': ' + data.errorMessage);
-                return;
-              }
-              failWithError('Lỗi Web Worker', {
-                name: data.errorName,
-                message: data.errorMessage,
-              });
-              return;
-            }
-            if (data.type === 'ready') {
-              const autoFlag = Boolean(data.autoFallback || isAutoFallback || data.fallbackReason);
-              onDetectorReady(
-                formatDelegateLabel(data.delegate, autoFlag),
-                fallbackInfo ?? data.fallbackReason,
-              );
-              return;
-            }
+          },
+          onReady: (info) => {
+            onDetectorReady(
+              formatDelegateLabel(info.delegate, info.autoFallback),
+              info.fallbackReason,
+            );
+          },
+          onResult: (data) => {
             recordDetection(
               data.detectMs,
               pendingBitmapMs,
               data.capturedAtMs,
               data.landmarks,
-              formatDelegateLabel(data.delegate, data.autoFallback || isAutoFallback),
+              formatDelegateLabel(data.delegate, data.effectiveAutoFallback),
               data.inputWidth,
               data.inputHeight,
             );
-          };
-          nextWorker.onerror = (event: ErrorEvent) => {
-            if (dead || worker !== nextWorker) {
-              return;
-            }
-            busy = false;
-            if (pref !== 'CPU') {
-              void respawnCpuWorker(event.message || 'Không khởi chạy được Web Worker');
-              return;
-            }
+          },
+          onFatal: (err) => {
             failWithError('Lỗi Web Worker', {
-              name: 'WorkerError',
-              message: event.message || 'Không khởi chạy được Web Worker',
+              name: err.errorName,
+              message: err.errorMessage,
             });
-          };
-          nextWorker.postMessage({
-            type: 'init',
-            origin: location.origin,
-            numHands: maxHands,
-            delegatePreference: pref,
-            autoFallback: isAutoFallback,
-          });
-        };
-
-        launchWorker(initialPref, initialAutoFallback);
+          },
+        });
+        supervisor = nextSupervisor;
+        nextSupervisor.start();
       } else {
         const created = await createLandmarker({
           origin: location.origin,
@@ -930,6 +887,7 @@ export function Spike() {
           return;
         }
         mainHandle = created;
+        mainCpuFallbackUsed = initialAutoFallback || created.delegate === 'CPU';
         onDetectorReady(
           formatDelegateLabel(
             created.delegate,
@@ -962,9 +920,9 @@ export function Spike() {
       dead = true;
       cancelAnimationFrame(rafId);
       cancelVideoCallback();
-      const oldWorker = worker;
-      worker = undefined;
-      void disposeAndTerminateWorker(oldWorker);
+      const oldSupervisor = supervisor;
+      supervisor = undefined;
+      void oldSupervisor?.dispose();
       mainHandle?.model.close();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);

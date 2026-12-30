@@ -10,3 +10,9 @@
 - Mọi thay đổi kiến trúc lớn phải cập nhật hoặc thêm ADR tương ứng trong `docs/decisions/`.
 - Cuối mỗi task, đề xuất sẵn 1 dòng commit message theo Conventional Commits (`feat(...)`, `fix(...)`, `perf(...)`, `chore(...)`, `docs(...)`).
 - Mọi tác vụ kiến trúc, tối ưu hiệu năng, CV/WebGL hoặc sửa lỗi đa tầng bắt buộc đọc và tuân thủ 5 bất biến trong docs/agents/PRINCIPAL_SPATIAL_PROMPT.md.
+
+
+## Quy tắc hoàn tất tự động (Auto-Finish)
+- Sau khi chỉnh sửa mã nguồn, tự động chạy pnpm check:all (PowerShell 5.1 dùng ; thay cho &&); nếu fail lint/type/test/build thì tự sửa và chạy lại tối đa 3 lần cho đến khi đạt EXIT=0.
+- Chỉ khi pnpm check:all đạt EXIT=0 VÀ nhánh Git hiện tại là nhánh feature (TUYỆT ĐỐI KHÔNG tự động commit/push khi đang đứng trên main), tự động chạy git add -A, git commit theo chuẩn Conventional Commit và git push -u origin <nhánh-hiện-tại>.
+- Khi toàn bộ lệnh thành công, trả về 1 bảng tóm tắt ngắn bắt đầu bằng [100% SUCCESS] kèm số lượng test pass, tên commit và tối đa 3 gạch đầu dòng để người dùng kiểm thử thực tế trên webcam. Nếu sau 3 lần thử vẫn lỗi thì dừng ngay và báo [BLOCKED] kèm lỗi gốc.

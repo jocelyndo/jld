@@ -18,7 +18,7 @@ import {
   computeScaledSize,
   createGpuSlowGuardState,
   createLandmarker,
-  disposeAndTerminateWorker,
+  decideMainRuntimeFailure,
   evaluateGpuSlowGuard,
   extractErrorParts,
   formatDelegateLabel,
@@ -28,7 +28,11 @@ import {
   type LandmarkerHandle,
 } from '../features/hand-input/landmarker';
 import { Spike } from '../features/hand-input/Spike';
-import type { WorkerPoint3D, WorkerResponse } from '../features/hand-input/worker';
+import type { WorkerPoint3D } from '../features/hand-input/worker';
+import {
+  createWorkerSupervisor,
+  type WorkerSupervisor,
+} from '../features/hand-input/worker-supervisor';
 import { bindPointerInput } from '../features/pointer-input';
 import {
   createHoloScene,
@@ -488,7 +492,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     }
 
     let dead = false;
-    let inFlight = false;
     let recovering = false;
     let vfcId: number | null = null;
     let videoFrameSeq = 0;
@@ -506,8 +509,9 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     let hudCtxCanvas: HTMLCanvasElement | null = null;
     let hudWidth = Math.max(1, hudCanvasRef.current?.clientWidth ?? 1);
     let hudHeight = Math.max(1, hudCanvasRef.current?.clientHeight ?? 1);
-    let worker: Worker | undefined;
+    let supervisor: WorkerSupervisor | undefined;
     let mainHandle: LandmarkerHandle | undefined;
+    let mainCpuFallbackUsed = false;
     const mainGpuGuard = createGpuSlowGuardState();
     let gestureState: GestureMachineState = createGestureState('explore', true);
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -979,9 +983,9 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       sceneRef.current?.setFrameHook(null);
       sceneRef.current?.setRotationSession(null);
       cancelVfc();
-      const oldWorker = worker;
-      worker = undefined;
-      void disposeAndTerminateWorker(oldWorker);
+      const oldSupervisor = supervisor;
+      supervisor = undefined;
+      void oldSupervisor?.dispose();
       mainHandle?.model.close();
       mainHandle = undefined;
       stopCameraTracks();
@@ -1013,10 +1017,12 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       }
 
       const video = videoRef.current;
+      const detectorReady =
+        mainHandle !== undefined || (supervisor !== undefined && supervisor.canAcceptFrame());
       const canProcessVideo =
         !document.hidden &&
         !recovering &&
-        !inFlight &&
+        detectorReady &&
         video !== null &&
         !video.paused &&
         !video.ended &&
@@ -1101,6 +1107,36 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
               return;
             }
           } catch (err: unknown) {
+            const failureAction = mainHandle
+              ? decideMainRuntimeFailure({
+                  currentDelegate: mainHandle.delegate,
+                  alreadyRecoveredToCpu: mainCpuFallbackUsed,
+                })
+              : 'shutdown-camera';
+            if (failureAction === 'fallback-to-cpu' && mainHandle) {
+              mainCpuFallbackUsed = true;
+              autoCpuSessionRef.current = true;
+              recovering = true;
+              const brokenHandle = mainHandle;
+              mainHandle = undefined;
+              try {
+                brokenHandle.model.close();
+              } catch {
+                // Bỏ qua lỗi khi đóng model GPU đã hỏng để giữ luồng camera sống.
+              }
+              clearOverlayCanvas();
+              sceneRef.current?.applyCommand({
+                kind: 'release',
+                releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
+              });
+              setBanner({
+                tone: 'loading',
+                icon: '⏳',
+                text: 'Lỗi GPU luồng chính · Đang chuyển sang Worker CPU (WASM SIMD)…',
+              });
+              setRuntime('worker');
+              return;
+            }
             const parts = extractErrorParts(err);
             shutdownCamera(
               'error',
@@ -1109,55 +1145,36 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             );
             return;
           }
-        } else if (worker) {
-          inFlight = true;
-          const activeWorker = worker;
-          const captureStartedAt = performance.now();
-          createScaledBitmap(video, scaled.width, scaled.height)
-            .then((frame) => {
-              let transferred = false;
-              try {
-                if (dead || recovering || activeWorker !== worker) {
-                  inFlight = false;
+        } else if (supervisor) {
+          const captureToken = supervisor.beginFrameCapture();
+          if (captureToken !== null) {
+            const activeSupervisor = supervisor;
+            const captureStartedAt = performance.now();
+            createScaledBitmap(video, scaled.width, scaled.height)
+              .then((frame) => {
+                if (dead || activeSupervisor !== supervisor) {
+                  activeSupervisor.abortFrameCapture(captureToken);
+                  frame.close();
                   return;
                 }
-                activeWorker.postMessage({ type: 'frame', frame, t: captureStartedAt }, [frame]);
-                transferred = true;
-              } catch (err: unknown) {
-                inFlight = false;
+                activeSupervisor.sendCapturedFrame(captureToken, frame, captureStartedAt);
+              })
+              .catch((err: unknown) => {
+                activeSupervisor.abortFrameCapture(captureToken);
                 if (!dead) {
                   const parts = extractErrorParts(err);
                   shutdownCamera(
                     'error',
                     '⚠️',
-                    'Lỗi gửi khung hình (' +
+                    'Lỗi khung hình (' +
                       parts.name +
                       ': ' +
                       parts.message +
                       ') · Chuyển chuột/cảm ứng',
                   );
                 }
-              } finally {
-                if (!transferred) {
-                  frame.close();
-                }
-              }
-            })
-            .catch((err: unknown) => {
-              inFlight = false;
-              if (!dead) {
-                const parts = extractErrorParts(err);
-                shutdownCamera(
-                  'error',
-                  '⚠️',
-                  'Lỗi khung hình (' +
-                    parts.name +
-                    ': ' +
-                    parts.message +
-                    ') · Chuyển chuột/cảm ứng',
-                );
-              }
-            });
+              });
+          }
         }
       }
     };
@@ -1200,7 +1217,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           return;
         }
         recovering = false;
-        inFlight = false;
         lastDelegate = delegate;
         setMetrics((prev) => {
           const next: HudMetrics = { ...prev, delegate };
@@ -1224,9 +1240,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         sceneRef.current?.setFrameHook(onCaptureTick, drawHoloOverlay);
       };
 
-      const initialPref: DelegatePreference =
-        delegatePref === 'AUTO' && autoCpuSessionRef.current ? 'CPU' : delegatePref;
-      const initialAutoFallback = delegatePref === 'AUTO' && autoCpuSessionRef.current;
+      const initialAutoFallback = delegatePref !== 'CPU' && autoCpuSessionRef.current;
+      const initialPref: DelegatePreference = initialAutoFallback ? 'CPU' : delegatePref;
 
       if (runtime === 'main') {
         const created = await createLandmarker({
@@ -1240,6 +1255,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           return;
         }
         mainHandle = created;
+        mainCpuFallbackUsed = initialAutoFallback || created.delegate === 'CPU';
         activateLoop(
           formatDelegateLabel(
             created.delegate,
@@ -1247,24 +1263,21 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           ),
         );
       } else {
-        const launchWorker = (pref: DelegatePreference, isAutoFallback: boolean): void => {
-          if (dead) {
-            return;
-          }
-          const nextWorker = new Worker(
-            new URL('../features/hand-input/worker.ts', import.meta.url),
-            { type: 'module' },
-          );
-          worker = nextWorker;
-
-          const respawnCpuWorker = async (_reason: string): Promise<void> => {
-            if (dead || worker !== nextWorker) {
+        const nextSupervisor = createWorkerSupervisor({
+          origin: location.origin,
+          numHands: 2,
+          initialPreference: initialPref,
+          initialAutoFallback,
+          spawnWorker: () =>
+            new Worker(new URL('../features/hand-input/worker.ts', import.meta.url), {
+              type: 'module',
+            }),
+          onRecovering: () => {
+            if (dead) {
               return;
             }
             recovering = true;
-            inFlight = false;
             autoCpuSessionRef.current = true;
-            worker = undefined;
             clearOverlayCanvas();
             sceneRef.current?.applyCommand({
               kind: 'release',
@@ -1277,95 +1290,41 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
               icon: '⏳',
               text: 'Đang tối ưu sang CPU (WASM SIMD)…',
             });
-            await disposeAndTerminateWorker(nextWorker);
-            if (dead) {
-              return;
-            }
-            launchWorker('CPU', true);
-          };
-
-          nextWorker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-            if (dead || worker !== nextWorker) {
-              return;
-            }
-            const data = event.data;
-            if (data.type === 'disposed') {
-              return;
-            }
-            if (data.type === 'dropped') {
-              inFlight = false;
-              return;
-            }
-            if (data.type === 'request-cpu-fallback') {
-              void respawnCpuWorker(data.reason);
-              return;
-            }
-            if (data.type === 'error') {
-              inFlight = false;
-              if (pref !== 'CPU') {
-                void respawnCpuWorker(data.errorName + ': ' + data.errorMessage);
-                return;
-              }
-              shutdownCamera(
-                'error',
-                '⚠️',
-                'Lỗi Web Worker (' +
-                  data.errorName +
-                  ': ' +
-                  data.errorMessage +
-                  ') · Chuyển chuột/cảm ứng',
-              );
-              return;
-            }
-            if (data.type === 'ready') {
-              const autoFlag = Boolean(data.autoFallback || isAutoFallback || data.fallbackReason);
-              const label = formatDelegateLabel(data.delegate, autoFlag);
-              activateLoop(
-                label,
-                isAutoFallback
-                  ? 'Đã tự động chuyển sang ' + label + ' (WASM SIMD) để tránh nghẽn GPU'
-                  : undefined,
-              );
-              return;
-            }
-            inFlight = false;
+          },
+          onReady: (info) => {
+            const label = formatDelegateLabel(info.delegate, info.autoFallback);
+            activateLoop(
+              label,
+              info.isCpuRespawn
+                ? 'Đã tự động chuyển sang ' + label + ' (WASM SIMD) để tránh nghẽn GPU'
+                : undefined,
+            );
+          },
+          onResult: (data) => {
             const loopMs = Math.max(data.detectMs, performance.now() - data.capturedAtMs);
             processDetectedHands(
               data.landmarks,
               data.handednesses,
               data.detectMs,
               loopMs,
-              formatDelegateLabel(data.delegate, data.autoFallback || isAutoFallback),
+              formatDelegateLabel(data.delegate, data.effectiveAutoFallback),
               data.capturedAtMs,
             );
-          };
-          nextWorker.onerror = (event: ErrorEvent) => {
-            if (dead || worker !== nextWorker) {
-              return;
-            }
-            inFlight = false;
-            if (pref !== 'CPU') {
-              void respawnCpuWorker(event.message || 'Worker lỗi');
-              return;
-            }
+          },
+          onFatal: (err) => {
             shutdownCamera(
               'error',
               '⚠️',
-              'Worker lỗi (' +
-                (event.message || 'Không chạy được Worker') +
+              'Lỗi Web Worker (' +
+                err.errorName +
+                ': ' +
+                err.errorMessage +
                 ') · Chuyển chuột/cảm ứng',
             );
-          };
-          nextWorker.postMessage({
-            type: 'init',
-            origin: location.origin,
-            numHands: 2,
-            delegatePreference: pref,
-            autoFallback: isAutoFallback,
-          });
-        };
-
-        launchWorker(initialPref, initialAutoFallback);
+          },
+        });
+        supervisor = nextSupervisor;
+        nextSupervisor.start();
       }
     };
 
@@ -1403,9 +1362,9 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       });
       clearOverlayCanvas();
       cancelVfc();
-      const oldWorker = worker;
-      worker = undefined;
-      void disposeAndTerminateWorker(oldWorker);
+      const oldSupervisor = supervisor;
+      supervisor = undefined;
+      void oldSupervisor?.dispose();
       mainHandle?.model.close();
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
