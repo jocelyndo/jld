@@ -21,6 +21,7 @@ import {
   type HandSampleInput,
   type RenderedHandTelemetry,
 } from './hand-renderer';
+import { createSphereWireframeGeometry } from './wire-geometry';
 
 export type { HandFrameBufferInput, HandSampleInput, RenderedHandTelemetry };
 
@@ -609,9 +610,7 @@ export function createHoloScene(
 
     let edgeGeom: THREE.BufferGeometry;
     if (kind === 'sphere') {
-      const wireSrc = new THREE.SphereGeometry(0.725, 12, 8);
-      edgeGeom = new THREE.WireframeGeometry(wireSrc);
-      wireSrc.dispose();
+      edgeGeom = createSphereWireframeGeometry();
     } else {
       edgeGeom = new THREE.EdgesGeometry(meshGeom, 12);
     }

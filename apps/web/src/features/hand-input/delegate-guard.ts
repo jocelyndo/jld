@@ -136,3 +136,19 @@ export function hasHudMetricsChanged(
     prev.delegate !== next.delegate
   );
 }
+
+export interface MainRuntimeFailureInput {
+  readonly currentDelegate: LandmarkerDelegate;
+  readonly alreadyRecoveredToCpu: boolean;
+}
+
+export type MainRuntimeFailureAction = 'fallback-to-cpu' | 'shutdown-camera';
+
+export function decideMainRuntimeFailure(
+  input: MainRuntimeFailureInput,
+): MainRuntimeFailureAction {
+  if (input.currentDelegate === 'GPU' && !input.alreadyRecoveredToCpu) {
+    return 'fallback-to-cpu';
+  }
+  return 'shutdown-camera';
+}

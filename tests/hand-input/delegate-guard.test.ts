@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeScaledSize,
   createGpuSlowGuardState,
+  decideMainRuntimeFailure,
   evaluateGpuSlowGuard,
   formatDelegateLabel,
   GPU_SLOW_CONSECUTIVE_LIMIT,
@@ -129,5 +130,28 @@ describe('Smart Delegate Fallback (GPU -> CPU WASM SIMD)', () => {
     // Đổi delegate hoặc FPS làm tròn -> có cập nhật.
     expect(hasHudMetricsChanged(base, { ...base, renderFps: 119 })).toBe(true);
     expect(hasHudMetricsChanged(base, { ...base, delegate: 'GPU' })).toBe(true);
+  });
+
+  it('P0-2: decideMainRuntimeFailure giữ camera và fallback CPU khi GPU lỗi lần đầu, chỉ tắt camera khi đã ở CPU hoặc đã fallback', () => {
+    expect(
+      decideMainRuntimeFailure({
+        currentDelegate: 'GPU',
+        alreadyRecoveredToCpu: false,
+      }),
+    ).toBe('fallback-to-cpu');
+
+    expect(
+      decideMainRuntimeFailure({
+        currentDelegate: 'GPU',
+        alreadyRecoveredToCpu: true,
+      }),
+    ).toBe('shutdown-camera');
+
+    expect(
+      decideMainRuntimeFailure({
+        currentDelegate: 'CPU',
+        alreadyRecoveredToCpu: false,
+      }),
+    ).toBe('shutdown-camera');
   });
 });

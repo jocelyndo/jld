@@ -3,6 +3,7 @@ import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import {
   computeScaledSize,
   createGpuSlowGuardState,
+  decideMainRuntimeFailure,
   evaluateGpuSlowGuard,
   formatDelegateLabel,
   GPU_SLOW_CONSECUTIVE_LIMIT,
@@ -19,12 +20,15 @@ import {
   type GpuSlowGuardState,
   type InputSizeOption,
   type LandmarkerDelegate,
+  type MainRuntimeFailureAction,
+  type MainRuntimeFailureInput,
   type ScaledDimensions,
 } from './delegate-guard';
 
 export {
   computeScaledSize,
   createGpuSlowGuardState,
+  decideMainRuntimeFailure,
   evaluateGpuSlowGuard,
   formatDelegateLabel,
   GPU_SLOW_CONSECUTIVE_LIMIT,
@@ -41,6 +45,8 @@ export {
   type GpuSlowGuardState,
   type InputSizeOption,
   type LandmarkerDelegate,
+  type MainRuntimeFailureAction,
+  type MainRuntimeFailureInput,
   type ScaledDimensions,
 };
 
