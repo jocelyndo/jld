@@ -62,8 +62,8 @@ function createMockBitmap(): {
 } {
   const closeSpy = vi.fn();
   const bitmap = {
-    width: 192,
-    height: 108,
+    width: 256,
+    height: 144,
     close: closeSpy,
   } as unknown as ImageBitmap;
   return { bitmap, closeSpy };
@@ -109,8 +109,8 @@ function makeSampleResult(capturedAtMs: number): Extract<WorkerResponse, { type:
     detectMs: 12,
     delegate: 'GPU',
     autoFallback: false,
-    inputWidth: 192,
-    inputHeight: 108,
+    inputWidth: 256,
+    inputHeight: 144,
   };
 }
 
@@ -131,8 +131,8 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
 
     const supervisor = createWorkerSupervisor({
       origin: 'http://localhost',
-      numHands: 2,
-      initialPreference: 'AUTO',
+      numHands: 1,
+      initialPreference: 'GPU',
       setTimeout: timer.setTimeout,
       clearTimeout: timer.clearTimeout,
       spawnWorker: () => {
@@ -154,8 +154,8 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
     expect(workers[0]?.posted[0]).toEqual({
       type: 'init',
       origin: 'http://localhost',
-      numHands: 2,
-      delegatePreference: 'AUTO',
+      numHands: 1,
+      delegatePreference: 'GPU',
       autoFallback: false,
     });
 
@@ -168,13 +168,13 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
       fallbackReason: undefined,
     });
 
-    // GPU chậm 5 frame -> Worker gửi request-cpu-fallback
+    // GPU gặp lỗi thật -> Worker gửi request-cpu-fallback
     workers[0]?.emitMessage({
       type: 'request-cpu-fallback',
-      reason: 'GPU > 90 ms liên tiếp 5 khung khi có tay',
+      reason: 'WebGL2 context lost',
     });
     expect(supervisor.getPhase()).toBe('recovering');
-    expect(recoveringReasons).toEqual(['GPU > 90 ms liên tiếp 5 khung khi có tay']);
+    expect(recoveringReasons).toEqual(['WebGL2 context lost']);
     // Trước khi ack disposed: chưa terminate và chưa spawn Worker CPU.
     expect(workers[0]?.terminateSpy).not.toHaveBeenCalled();
     expect(workers.length).toBe(1);
@@ -189,7 +189,7 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
     expect(workers[1]?.posted[0]).toEqual({
       type: 'init',
       origin: 'http://localhost',
-      numHands: 2,
+      numHands: 1,
       delegatePreference: 'CPU',
       autoFallback: true,
     });
@@ -208,7 +208,7 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
       delegate: 'CPU',
       autoFallback: true,
       isCpuRespawn: true,
-      fallbackReason: 'GPU > 90 ms liên tiếp 5 khung khi có tay',
+      fallbackReason: 'WebGL2 context lost',
     });
     expect(fatalList).toEqual([]);
   });
@@ -220,8 +220,8 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
 
     const supervisor = createWorkerSupervisor({
       origin: 'http://localhost',
-      numHands: 2,
-      initialPreference: 'AUTO',
+      numHands: 1,
+      initialPreference: 'GPU',
       disposeTimeoutMs: 150,
       setTimeout: timer.setTimeout,
       clearTimeout: timer.clearTimeout,
@@ -260,8 +260,8 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
 
     const supervisor = createWorkerSupervisor({
       origin: 'http://localhost',
-      numHands: 2,
-      initialPreference: 'AUTO',
+      numHands: 1,
+      initialPreference: 'GPU',
       setTimeout: timer.setTimeout,
       clearTimeout: timer.clearTimeout,
       spawnWorker: () => {
@@ -328,8 +328,8 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
 
     const supervisor = createWorkerSupervisor({
       origin: 'http://localhost',
-      numHands: 2,
-      initialPreference: 'AUTO',
+      numHands: 1,
+      initialPreference: 'GPU',
       setTimeout: timer.setTimeout,
       clearTimeout: timer.clearTimeout,
       spawnWorker: () => {
@@ -378,8 +378,8 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
 
     const supervisor = createWorkerSupervisor({
       origin: 'http://localhost',
-      numHands: 2,
-      initialPreference: 'AUTO',
+      numHands: 1,
+      initialPreference: 'GPU',
       setTimeout: timer.setTimeout,
       clearTimeout: timer.clearTimeout,
       spawnWorker: () => {
@@ -422,8 +422,8 @@ describe('WorkerSupervisor thuần FSM (S2a — khóa vòng đời Worker phía 
 
     const supervisor = createWorkerSupervisor({
       origin: 'http://localhost',
-      numHands: 2,
-      initialPreference: 'AUTO',
+      numHands: 1,
+      initialPreference: 'GPU',
       setTimeout: timer.setTimeout,
       clearTimeout: timer.clearTimeout,
       spawnWorker: () => {

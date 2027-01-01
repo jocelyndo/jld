@@ -1,74 +1,48 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import { describe, expect, it } from 'vitest';
-import { LEAD_TIME_GAIN } from '../../packages/gesture-engine/src/index';
 import {
   assignHandSlots,
-  COLOR_HAND_BRAKE_RED,
   COLOR_HAND_DELETE_ORANGE,
   COLOR_HAND_IDLE_YELLOW,
   COLOR_HAND_PINCH_PURPLE,
   COLOR_HAND_POINT_CYAN,
   COLOR_HAND_ZOOM_EMERALD,
-  computeAdaptiveLeadTimeGain,
-  LEAD_GAP_ATTENUATE_START_MS,
-  LEAD_GAP_HARD_OFF_MS,
+  computeContainRect,
   resolveHand2DStyle,
   resolveLegendKey,
 } from '../../apps/web/src/features/viewport-3d/hand-layout';
-import { createHand3DRenderer } from '../../apps/web/src/features/viewport-3d/hand-renderer';
-import { Scene } from '../../apps/web/src/features/viewport-3d/wire-geometry';
+import {
+  createHand2DTracker,
+  HAND_2D_FAST_SNAP_DIST,
+} from '../../apps/web/src/features/viewport-3d/hand-renderer';
 import { makeHandLandmarks } from '../gesture/fixtures';
 
-describe('Bảng màu trạng thái tay 2D & Bộ đệm nội suy 144Hz thống nhất', () => {
-  it('Idle / hover chưa kích hoạt cử chỉ / tay phụ nghỉ / lockout trả về màu vàng mặc định #FACC15 với viền tương phản Sáng & Tối', () => {
-    const idleDark = resolveHand2DStyle({
-      pose: 'none',
-      gestureKind: 'idle',
-      isPrimaryHand: true,
-      isTwoHandZoom: false,
-      actionLock: 'auto',
-      theme: 'dark',
-    });
-    expect(idleDark.state).toBe('idle');
-    expect(idleDark.active).toBe(false);
-    expect(idleDark.strokeHex).toBe(COLOR_HAND_IDLE_YELLOW);
-    expect(idleDark.casingRgba).toContain('rgba(');
-    expect(idleDark.glowRgba).toContain('250, 204, 21');
+describe('Bảng màu tay 2D 1-pass, computeContainRect & Bộ lọc Zero-Tail', () => {
+  it('Idle / hover chưa kích hoạt / tay phụ nghỉ / lockout trả về màu vàng mặc định #FACC15', () => {
+    expect(
+      resolveHand2DStyle({
+        pose: 'none',
+        gestureKind: 'idle',
+        isPrimaryHand: true,
+        isTwoHandZoom: false,
+      }),
+    ).toMatchObject({ state: 'idle', active: false, strokeHex: COLOR_HAND_IDLE_YELLOW });
 
-    // Hover 1 ngón chưa kích hoạt dwell/carry -> vẫn màu vàng mặc định.
-    const hoverLight = resolveHand2DStyle({
-      pose: 'point',
-      gestureKind: 'hover',
-      isPrimaryHand: true,
-      isTwoHandZoom: false,
-      actionLock: 'auto',
-      theme: 'light',
-    });
-    expect(hoverLight.state).toBe('idle');
-    expect(hoverLight.active).toBe(false);
-    expect(hoverLight.strokeHex).toBe(COLOR_HAND_IDLE_YELLOW);
-    expect(hoverLight.casingRgba).not.toBe(idleDark.casingRgba);
+    expect(
+      resolveHand2DStyle({
+        pose: 'point',
+        gestureKind: 'hover',
+        isPrimaryHand: true,
+        isTwoHandZoom: false,
+      }).strokeHex,
+    ).toBe(COLOR_HAND_IDLE_YELLOW);
 
-    // Xòe tay nghỉ chưa phanh -> vàng mặc định.
-    const openIdle = resolveHand2DStyle({
-      pose: 'open',
-      gestureKind: 'idle',
-      isPrimaryHand: true,
-      isTwoHandZoom: false,
-      actionLock: 'auto',
-      brakeActive: false,
-    });
-    expect(openIdle.state).toBe('idle');
-    expect(openIdle.strokeHex).toBe(COLOR_HAND_IDLE_YELLOW);
-
-    // Pinch bị lockout ngoài nền trống hoặc khóa actionLock='move' -> vàng mặc định.
     expect(
       resolveHand2DStyle({
         pose: 'pinch',
         gestureKind: 'idle',
         isPrimaryHand: true,
         isTwoHandZoom: false,
-        actionLock: 'auto',
         lockout: true,
       }).strokeHex,
     ).toBe(COLOR_HAND_IDLE_YELLOW);
@@ -79,41 +53,27 @@ describe('Bảng màu trạng thái tay 2D & Bộ đệm nội suy 144Hz thống
         gestureKind: 'idle',
         isPrimaryHand: true,
         isTwoHandZoom: false,
-        actionLock: 'move',
-        lockout: false,
+        enableRotate: false,
       }).strokeHex,
     ).toBe(COLOR_HAND_IDLE_YELLOW);
 
-    // Tay phụ nghỉ khi không zoom 2 tay -> vàng mặc định.
     expect(
       resolveHand2DStyle({
         pose: 'point',
         gestureKind: 'pinch_rotate',
         isPrimaryHand: false,
         isTwoHandZoom: false,
-        actionLock: 'auto',
       }).strokeHex,
     ).toBe(COLOR_HAND_IDLE_YELLOW);
   });
 
-  it('Khi sử dụng bình thường tự chuyển đúng màu của từng cử chỉ đang hoạt động', () => {
-    expect(
-      resolveHand2DStyle({
-        pose: 'point',
-        gestureKind: 'dwell',
-        isPrimaryHand: true,
-        isTwoHandZoom: false,
-        actionLock: 'auto',
-      }),
-    ).toMatchObject({ state: 'point', active: true, strokeHex: COLOR_HAND_POINT_CYAN });
-
+  it('Khi sử dụng cử chỉ đổi đúng màu tương ứng và đồng nhất resolveLegendKey', () => {
     expect(
       resolveHand2DStyle({
         pose: 'point',
         gestureKind: 'point_carry',
         isPrimaryHand: true,
         isTwoHandZoom: false,
-        actionLock: 'auto',
       }),
     ).toMatchObject({ state: 'point', active: true, strokeHex: COLOR_HAND_POINT_CYAN });
 
@@ -123,30 +83,17 @@ describe('Bảng màu trạng thái tay 2D & Bộ đệm nội suy 144Hz thống
         gestureKind: 'pinch_rotate',
         isPrimaryHand: true,
         isTwoHandZoom: false,
-        actionLock: 'auto',
       }),
     ).toMatchObject({ state: 'pinch', active: true, strokeHex: COLOR_HAND_PINCH_PURPLE });
 
-    // Zoom 2 tay: cả tay chính lẫn tay phụ đều chuyển sang xanh lục bảo.
     expect(
       resolveHand2DStyle({
         pose: 'pinch',
         gestureKind: 'two_hand_zoom',
         isPrimaryHand: false,
         isTwoHandZoom: true,
-        actionLock: 'auto',
       }),
     ).toMatchObject({ state: 'zoom', active: true, strokeHex: COLOR_HAND_ZOOM_EMERALD });
-
-    expect(
-      resolveHand2DStyle({
-        pose: 'open',
-        gestureKind: 'brake',
-        isPrimaryHand: true,
-        isTwoHandZoom: false,
-        actionLock: 'auto',
-      }),
-    ).toMatchObject({ state: 'brake', active: true, strokeHex: COLOR_HAND_BRAKE_RED });
 
     expect(
       resolveHand2DStyle({
@@ -154,88 +101,88 @@ describe('Bảng màu trạng thái tay 2D & Bộ đệm nội suy 144Hz thống
         gestureKind: 'corner_delete',
         isPrimaryHand: true,
         isTwoHandZoom: false,
-        actionLock: 'auto',
       }),
     ).toMatchObject({ state: 'delete', active: true, strokeHex: COLOR_HAND_DELETE_ORANGE });
 
-    expect(
-      resolveHand2DStyle({
-        pose: 'point',
-        gestureKind: 'point_carry',
-        isPrimaryHand: true,
+    expect(resolveLegendKey('idle', 'none', true, false)).toBe('none');
+    expect(resolveLegendKey('hover', 'point', true, false)).toBe('none');
+    expect(resolveLegendKey('dwell', 'point', true, false)).toBe('point');
+    expect(resolveLegendKey('pinch_rotate', 'pinch', true, false)).toBe('pinch');
+    expect(resolveLegendKey('two_hand_zoom', 'pinch', true, false)).toBe('zoom');
+    expect(resolveLegendKey('corner_delete', 'point', true, false)).toBe('delete');
+  });
+
+  it('computeContainRect giữ trọn cảm biến 16:9 không crop mép/góc trên màn hình 16:9, 4:3, 9:16', () => {
+    // Khớp 16:9
+    expect(computeContainRect(640, 360, 1280, 720)).toEqual({
+      offsetX: 0,
+      offsetY: 0,
+      drawWidth: 1280,
+      drawHeight: 720,
+    });
+
+    // Video 16:9 trên màn hình 4:3 -> letterbox trên/dưới, giữ đủ chiều rộng
+    const rect43 = computeContainRect(640, 360, 800, 600);
+    expect(rect43.drawWidth).toBeCloseTo(800, 6);
+    expect(rect43.drawHeight).toBeCloseTo(450, 6);
+    expect(rect43.offsetX).toBeCloseTo(0, 6);
+    expect(rect43.offsetY).toBeCloseTo(75, 6);
+
+    // Video 16:9 trên màn hình dọc 9:16 -> letterbox lớn hơn, không crop ngang
+    const rect916 = computeContainRect(640, 360, 360, 640);
+    expect(rect916.drawWidth).toBeCloseTo(360, 6);
+    expect(rect916.drawHeight).toBeCloseTo(202.5, 6);
+    expect(rect916.offsetY).toBeCloseTo((640 - 202.5) / 2, 6);
+  });
+
+  it('createHand2DTracker: khử rung khi đứng yên, Direct-Snap 0 trễ khi vẩy nhanh', () => {
+    const tracker = createHand2DTracker();
+
+    // 1) Đứng yên rung nhỏ (±0.002) -> biên độ sau lọc nhỏ hơn biên độ thô.
+    const baseX = 0.5;
+    const rawAmp = 0.002;
+    let minOut = Number.POSITIVE_INFINITY;
+    let maxOut = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < 12; i += 1) {
+      const jitterX = baseX + (i % 2 === 0 ? rawAmp : -rawAmp);
+      tracker.setHandFrame({
+        hands: [
+          {
+            handedness: 'Right',
+            landmarks: makeHandLandmarks('point', jitterX, 0.5, 0.12),
+            pose: 'point',
+            palmScale: 0.12,
+          },
+        ],
+        captureTimestampMs: i * 33,
         isTwoHandZoom: false,
-        actionLock: 'auto',
-        cornerDeleteArmed: true,
-      }),
-    ).toMatchObject({ state: 'delete', active: true, strokeHex: COLOR_HAND_DELETE_ORANGE });
-  });
+        aspectRatio: 16 / 9,
+      });
+      if (i >= 4) {
+        const tipX = tracker.getTelemetry().hands[0]?.landmarks[8]?.x ?? 0;
+        minOut = Math.min(minOut, tipX);
+        maxOut = Math.max(maxOut, tipX);
+      }
+    }
+    expect(maxOut - minOut).toBeLessThan(rawAmp * 2 * 0.85);
 
-  it('resolveLegendKey đồng nhất với bảng màu 2D (Idle/Hover/Lockout -> none; Active -> đúng khóa cử chỉ)', () => {
-    expect(resolveLegendKey('idle', 'none', 'auto', false)).toBe('none');
-    expect(resolveLegendKey('hover', 'point', 'auto', false)).toBe('none');
-    expect(resolveLegendKey('idle', 'pinch', 'auto', true)).toBe('none');
-    expect(resolveLegendKey('dwell', 'point', 'auto', false)).toBe('point');
-    expect(resolveLegendKey('point_carry', 'point', 'auto', false)).toBe('point');
-    expect(resolveLegendKey('pinch_rotate', 'pinch', 'auto', false)).toBe('pinch');
-    expect(resolveLegendKey('two_hand_zoom', 'pinch', 'auto', false)).toBe('zoom');
-    expect(resolveLegendKey('brake', 'open', 'auto', false)).toBe('brake');
-    expect(resolveLegendKey('corner_delete', 'point', 'auto', false)).toBe('delete');
-  });
-
-  it('computeAdaptiveLeadTimeGain & handRenderer tự giảm/tắt ngoại suy lead khi khoảng cách 2 frame nhận tay > 60 ms', () => {
-    expect(LEAD_GAP_ATTENUATE_START_MS).toBe(60);
-    expect(computeAdaptiveLeadTimeGain(33, 16)).toBeCloseTo(LEAD_TIME_GAIN, 6);
-    expect(computeAdaptiveLeadTimeGain(60, 20)).toBeCloseTo(LEAD_TIME_GAIN, 6);
-
-    const midGap = (LEAD_GAP_ATTENUATE_START_MS + LEAD_GAP_HARD_OFF_MS) / 2;
-    expect(computeAdaptiveLeadTimeGain(midGap, 10)).toBeCloseTo(LEAD_TIME_GAIN * 0.5, 6);
-    expect(computeAdaptiveLeadTimeGain(LEAD_GAP_HARD_OFF_MS, 10)).toBe(0);
-    expect(computeAdaptiveLeadTimeGain(120, 10)).toBe(0);
-    expect(computeAdaptiveLeadTimeGain(33, 95)).toBe(0);
-
-    // Kiểm chứng thực tế trên createHand3DRenderer với khoảng cách frame 95 ms (> 60 ms): không vọt lố vượt quá landmark thật.
-    const scene = new Scene();
-    const tracker = createHand3DRenderer(scene, 'dark');
-
-    const lm1 = makeHandLandmarks('point', 0.4, 0.5, 0.12);
-    const lm2 = makeHandLandmarks('point', 0.5, 0.5, 0.12);
-    const lm3 = makeHandLandmarks('point', 0.6, 0.5, 0.12);
-    const realIndexTipX3 = lm3[8]?.x ?? 0;
-
+    // 2) Vẩy nhanh vượt ngưỡng HAND_2D_FAST_SNAP_DIST -> bám trực tiếp 100% tọa độ thật (lag === 0).
+    const fastLm = makeHandLandmarks('point', baseX + HAND_2D_FAST_SNAP_DIST * 4, 0.5, 0.12);
+    const expectedTipX = fastLm[8]?.x ?? 0;
     tracker.setHandFrame({
-      hands: [{ handedness: 'Right', landmarks: lm1, pose: 'point', palmScale: 0.12 }],
-      captureTimestampMs: 0,
+      hands: [{ handedness: 'Right', landmarks: fastLm, pose: 'point', palmScale: 0.12 }],
+      captureTimestampMs: 12 * 33,
       isTwoHandZoom: false,
-      actionLock: 'auto',
       aspectRatio: 16 / 9,
     });
-    tracker.update(10, 0.016, undefined, false);
-
-    tracker.setHandFrame({
-      hands: [{ handedness: 'Right', landmarks: lm2, pose: 'point', palmScale: 0.12 }],
-      captureTimestampMs: 95,
-      isTwoHandZoom: false,
-      actionLock: 'auto',
-      aspectRatio: 16 / 9,
-    });
-    tracker.update(110, 0.016, undefined, false);
-
-    tracker.setHandFrame({
-      hands: [{ handedness: 'Right', landmarks: lm3, pose: 'point', palmScale: 0.12 }],
-      captureTimestampMs: 190,
-      isTwoHandZoom: false,
-      actionLock: 'auto',
-      aspectRatio: 16 / 9,
-    });
-    tracker.update(215, 0.016, undefined, false);
-
-    const renderedTipX = tracker.getTelemetry().hands[0]?.landmarks[8]?.x ?? 0;
-    expect(renderedTipX).toBeLessThanOrEqual(realIndexTipX3 + 1e-6);
+    const snappedTipX = tracker.getTelemetry().hands[0]?.landmarks[8]?.x ?? 0;
+    expect(Math.abs(snappedTipX - expectedTipX)).toBeLessThan(1e-9);
 
     tracker.dispose();
+    expect(tracker.getTelemetry().count).toBe(0);
   });
 
-  it('P1-9: assignHandSlots giữ nguyên slot active khi chuyển 1 -> 2 tay kể cả khi đảo nhãn Left/Right', () => {
+  it('assignHandSlots giữ nguyên slot active khi chuyển 1 -> 2 tay kể cả khi đảo nhãn Left/Right', () => {
     const slots = [
       { active: true, palmX: 0.3, palmY: 0.5 },
       { active: false, palmX: 0, palmY: 0 },

@@ -3,16 +3,20 @@ import type { Plane, PointId, Vec3 } from '@jld/geo-kernel';
 
 export type ObjectId = string;
 
+export const HAND_LANDMARK_COUNT = 21;
+export const ROTATE_DRAG_RAD_PER_UNIT = 5.6;
+export const SGK_DEFAULT_ROT_X = 0.34;
+export const SGK_DEFAULT_ROT_Y = -0.58;
+
 export interface ScreenPoint {
   readonly x: number;
   readonly y: number;
 }
 
-export interface Quat {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-  readonly w: number;
+export interface MutableVec3 {
+  x: number;
+  y: number;
+  z: number;
 }
 
 export interface SceneTarget {
@@ -21,10 +25,6 @@ export interface SceneTarget {
   readonly y: number;
   readonly radius: number;
 }
-
-export type ActionLock = 'auto' | 'move' | 'rotate' | 'zoom';
-
-export type InteractionMode = 'direct' | 'focus';
 
 export type DeleteCorner = 'bottom_left' | 'bottom_right';
 
@@ -43,17 +43,14 @@ export type HoloGestureKind =
   | 'hover'
   | 'dwell'
   | 'point_carry'
-  | 'flick'
   | 'corner_delete'
   | 'pinch_rotate'
-  | 'two_hand_zoom'
-  | 'brake';
+  | 'two_hand_zoom';
 
 export type Command =
   | { kind: 'hover'; id: ObjectId | null; point: ScreenPoint | null }
   | { kind: 'select'; id: ObjectId }
   | { kind: 'move'; id: ObjectId; dx: number; dy: number; to?: ScreenPoint }
-  | { kind: 'flick'; id: ObjectId; vx: number; vy: number }
   | {
       kind: 'delete';
       id: ObjectId;
@@ -63,13 +60,9 @@ export type Command =
       vy?: number;
     }
   | { kind: 'rotate'; dx: number; dy: number; id?: ObjectId }
-  | { kind: 'spin'; velocity: number; velocityY?: number; id?: ObjectId }
   | { kind: 'grab'; points: readonly ScreenPoint[]; id?: ObjectId }
-  | { kind: 'release'; id?: ObjectId; releaseSpeed?: number }
-  | { kind: 'transform'; panX: number; panY: number; rotation: Quat; factor: number; id?: ObjectId }
-  | { kind: 'brake'; id?: ObjectId }
+  | { kind: 'release'; id?: ObjectId }
   | { kind: 'zoom'; factor: number; id?: ObjectId }
-  | { kind: 'toss'; speed: number; id?: ObjectId }
   | { kind: 'dragPoint'; id: PointId; to: Vec3 }
   | { kind: 'cut'; plane: Plane }
   | { kind: 'undo' }
@@ -84,8 +77,7 @@ export interface HandFrame {
   readonly aspectRatio?: number;
   readonly targets?: readonly SceneTarget[];
   readonly activeObjectId?: ObjectId | null;
-  readonly actionLock?: ActionLock;
-  readonly interactionMode?: InteractionMode;
+  readonly enableRotate?: boolean;
 }
 
 export type GestureMode = 'explore' | 'construct' | 'cut_unfold' | 'play';
@@ -96,7 +88,6 @@ export interface GestureState {
   readonly sinceMs: number | null;
   readonly dwellProgress?: number;
   readonly dwellTargetId?: ObjectId | null;
-  readonly edgeOrbitActive?: boolean;
   readonly activeTargetId?: ObjectId | null;
   readonly lockout?: boolean;
   readonly cornerDeleteHint?: CornerDeleteHint;

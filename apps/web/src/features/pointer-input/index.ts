@@ -1,5 +1,5 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
-import { ROTATE_DRAG_RAD_PER_UNIT, type Command, type ObjectId } from '@jld/gesture-engine';
+import type { Command, ObjectId } from '@jld/gesture-engine';
 
 interface PointerPoint {
   readonly x: number;
@@ -14,21 +14,14 @@ export interface PointerBindingOptions {
 const WHEEL_ZOOM_SENSITIVITY = 0.0014;
 const MIN_ZOOM_STEP = 0.5;
 const MAX_ZOOM_STEP = 2.0;
-const POINTER_SPIN_THRESHOLD = 0.45;
-const POINTER_FLICK_THRESHOLD = 0.55;
-const MIN_DT_SEC = 0.008;
-const VELOCITY_SMOOTH_FACTOR = 0.45;
 
-/** Gắn điều khiển chuột & cảm ứng dự phòng (click chọn hình, kéo xoay, Shift/chuột phải di chuyển & gạt, cuộn zoom). */
+/** Gắn điều khiển chuột & cảm ứng dự phòng (click chọn hình, kéo xoay, Shift/chuột phải di chuyển, cuộn zoom). */
 export function bindPointerInput(element: HTMLElement, options: PointerBindingOptions): () => void {
   const { onCommand, onPick } = options;
   const previousTouchAction = element.style.touchAction;
   element.style.touchAction = 'none';
 
   const pointers = new Map<number, PointerPoint>();
-  let lastMoveTimeMs = 0;
-  let smoothedVx = 0;
-  let smoothedVy = 0;
   let lastPinchDist = 0;
   let wasTwoFinger = false;
   let dragMode: 'rotate' | 'move' = 'rotate';
@@ -55,16 +48,12 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
   const onPointerDown = (event: PointerEvent): void => {
     element.setPointerCapture(event.pointerId);
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    lastMoveTimeMs = event.timeStamp;
-    smoothedVx = 0;
-    smoothedVy = 0;
 
     if (pointers.size === 1) {
       wasTwoFinger = false;
       didDrag = false;
       activeDragId = onPick?.(event.clientX, event.clientY) ?? null;
       dragMode = event.button === 2 || event.shiftKey ? 'move' : 'rotate';
-      onCommand(activeDragId !== null ? { kind: 'brake', id: activeDragId } : { kind: 'brake' });
     } else if (pointers.size === 2) {
       wasTwoFinger = true;
       lastPinchDist = computeTwoPointerDistance();
@@ -91,8 +80,6 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
 
     const width = Math.max(1, element.clientWidth);
     const height = Math.max(1, element.clientHeight);
-    const dtSec = Math.max(MIN_DT_SEC, (event.timeStamp - lastMoveTimeMs) / 1000);
-    lastMoveTimeMs = event.timeStamp;
 
     if (dragMode === 'move' && activeDragId !== null) {
       const dx = (next.x - prev.x) / width;
@@ -102,10 +89,6 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
       }
       didDrag = true;
       onCommand({ kind: 'move', id: activeDragId, dx, dy });
-      smoothedVx =
-        smoothedVx * (1 - VELOCITY_SMOOTH_FACTOR) + (dx / dtSec) * VELOCITY_SMOOTH_FACTOR;
-      smoothedVy =
-        smoothedVy * (1 - VELOCITY_SMOOTH_FACTOR) + (dy / dtSec) * VELOCITY_SMOOTH_FACTOR;
       return;
     }
 
@@ -121,8 +104,6 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
         ? { kind: 'rotate', id: activeDragId, dx, dy }
         : { kind: 'rotate', dx, dy },
     );
-    smoothedVx = smoothedVx * (1 - VELOCITY_SMOOTH_FACTOR) + (dx / dtSec) * VELOCITY_SMOOTH_FACTOR;
-    smoothedVy = smoothedVy * (1 - VELOCITY_SMOOTH_FACTOR) + (dy / dtSec) * VELOCITY_SMOOTH_FACTOR;
   };
 
   const endPointer = (event: PointerEvent): void => {
@@ -136,30 +117,10 @@ export function bindPointerInput(element: HTMLElement, options: PointerBindingOp
 
     if (pointers.size === 0) {
       if (!wasTwoFinger && didDrag) {
-        if (dragMode === 'move' && activeDragId !== null) {
-          if (Math.hypot(smoothedVx, smoothedVy) >= POINTER_FLICK_THRESHOLD) {
-            onCommand({ kind: 'flick', id: activeDragId, vx: smoothedVx, vy: smoothedVy });
-          }
-          onCommand({ kind: 'release', id: activeDragId });
-        } else {
-          const speedUnits = Math.hypot(smoothedVx, smoothedVy);
-          if (speedUnits >= POINTER_SPIN_THRESHOLD) {
-            onCommand(
-              activeDragId !== null
-                ? { kind: 'spin', id: activeDragId, velocity: smoothedVx, velocityY: smoothedVy }
-                : { kind: 'spin', velocity: smoothedVx, velocityY: smoothedVy },
-            );
-          }
-          const releaseSpeed = speedUnits * ROTATE_DRAG_RAD_PER_UNIT;
-          onCommand(
-            activeDragId !== null
-              ? { kind: 'release', id: activeDragId, releaseSpeed }
-              : { kind: 'release', releaseSpeed },
-          );
-        }
+        onCommand(
+          activeDragId !== null ? { kind: 'release', id: activeDragId } : { kind: 'release' },
+        );
       }
-      smoothedVx = 0;
-      smoothedVy = 0;
       lastPinchDist = 0;
       wasTwoFinger = false;
       didDrag = false;

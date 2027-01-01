@@ -5,8 +5,6 @@ import {
   CpuFallbackRequiredError,
   createLandmarker,
   disposeAndTerminateWorker,
-  GPU_SLOW_CONSECUTIVE_LIMIT,
-  GPU_SLOW_THRESHOLD_MS,
   probeWebGL2,
   resetModuleLandmarkerGuardForTests,
   type LandmarkerHandle,
@@ -17,7 +15,7 @@ import {
   type WorkerResponse,
 } from '../../apps/web/src/features/hand-input/worker';
 
-function makeMockBitmap(width = 192, height = 108): {
+function makeMockBitmap(width = 256, height = 144): {
   readonly bitmap: ImageBitmap;
   readonly closeSpy: ReturnType<typeof vi.fn>;
 } {
@@ -48,16 +46,16 @@ function makeMockHandModel(handCount: number): {
   return { model, closeSpy };
 }
 
-describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
+describe('Giao thức Worker tinh gọn (khóa GPU, chỉ fallback khi lỗi thật, P0-1/P0-3/P1-3/P1-4)', () => {
   afterEach(() => {
     resetModuleLandmarkerGuardForTests();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
-  it('P0-1: sau 5 khung GPU chậm > 90ms khi có tay chỉ phát request-cpu-fallback, KHÔNG gọi createLandmarker lần 2', async () => {
+  it('10 khung GPU chậm liên tiếp (200ms) vẫn GIỮ GPU, KHÔNG phát request-cpu-fallback', async () => {
     const responses: WorkerResponse[] = [];
-    const { model, closeSpy } = makeMockHandModel(2);
+    const { model, closeSpy } = makeMockHandModel(1);
     const createLandmarkerSpy = vi.fn(
       async (): Promise<LandmarkerHandle> => ({
         model,
@@ -66,13 +64,12 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
     );
 
     let clock = 0;
-    const stepMs = GPU_SLOW_THRESHOLD_MS + 40;
     const handler = createWorkerMessageHandler({
       createLandmarker: createLandmarkerSpy,
       postMessage: (msg) => responses.push(msg),
       now: () => {
         const current = clock;
-        clock += stepMs;
+        clock += 200;
         return current;
       },
     });
@@ -80,8 +77,8 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
     await handler({
       type: 'init',
       origin: 'http://localhost',
-      numHands: 2,
-      delegatePreference: 'AUTO',
+      numHands: 1,
+      delegatePreference: 'GPU',
     });
     expect(responses[0]).toEqual({
       type: 'ready',
@@ -90,23 +87,23 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
       autoFallback: false,
     });
 
-    for (let i = 0; i < GPU_SLOW_CONSECUTIVE_LIMIT; i += 1) {
+    for (let i = 0; i < 10; i += 1) {
       const { bitmap, closeSpy: frameClose } = makeMockBitmap();
       await handler({ type: 'frame', frame: bitmap, t: (i + 1) * 33 });
       expect(frameClose).toHaveBeenCalledTimes(1);
     }
 
     expect(createLandmarkerSpy).toHaveBeenCalledTimes(1);
-    expect(closeSpy).toHaveBeenCalledTimes(1);
-    const fallbackMsg = responses.find((r) => r.type === 'request-cpu-fallback');
-    expect(fallbackMsg).toBeDefined();
-    expect(fallbackMsg?.type === 'request-cpu-fallback' ? fallbackMsg.reason : '').toContain('90');
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(responses.some((r) => r.type === 'request-cpu-fallback')).toBe(false);
 
-    // Khung hình gửi tới sau khi GPU handle đã đóng phải trả về dropped để mở khóa inFlight (P0-3).
-    const { bitmap: trailingBitmap, closeSpy: trailingClose } = makeMockBitmap();
-    await handler({ type: 'frame', frame: trailingBitmap, t: 999 });
-    expect(trailingClose).toHaveBeenCalledTimes(1);
-    expect(responses[responses.length - 1]).toEqual({ type: 'dropped', capturedAtMs: 999 });
+    const results = responses.filter(
+      (r): r is Extract<WorkerResponse, { readonly type: 'result' }> => r.type === 'result',
+    );
+    expect(results).toHaveLength(10);
+    expect(results.every((r) => r.delegate === 'GPU')).toBe(true);
+    expect(results[0]?.inputWidth).toBe(256);
+    expect(results[0]?.inputHeight).toBe(144);
   });
 
   it('P0-1: lỗi init GPU trong ES Module Worker ném CpuFallbackRequiredError và KHÔNG gọi createFromOptions lần 2', async () => {
@@ -125,8 +122,8 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
         {
           origin: 'http://localhost',
           isModule: true,
-          numHands: 2,
-          delegatePreference: 'AUTO',
+          numHands: 1,
+          delegatePreference: 'GPU',
         },
         {
           forVisionTasks,
@@ -138,13 +135,12 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
 
     expect(createFromOptions).toHaveBeenCalledTimes(1);
 
-    // Gọi createLandmarker lần 2 trong cùng ES Module Worker bị chặn ngay lập tức.
     await expect(
       createLandmarker(
         {
           origin: 'http://localhost',
           isModule: true,
-          numHands: 2,
+          numHands: 1,
           delegatePreference: 'CPU',
         },
         {
@@ -156,7 +152,6 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
     ).rejects.toThrow('Bất biến P0-1');
     expect(createFromOptions).toHaveBeenCalledTimes(1);
 
-    // Worker chuyển CpuFallbackRequiredError thành request-cpu-fallback và chặn init lần 2.
     const responses: WorkerResponse[] = [];
     const workerCreate = vi.fn(async () => {
       throw new CpuFallbackRequiredError('GPU init lỗi');
@@ -169,15 +164,15 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
     await handler({
       type: 'init',
       origin: 'http://localhost',
-      numHands: 2,
-      delegatePreference: 'AUTO',
+      numHands: 1,
+      delegatePreference: 'GPU',
     });
     expect(responses).toEqual([{ type: 'request-cpu-fallback', reason: 'GPU init lỗi' }]);
 
     await handler({
       type: 'init',
       origin: 'http://localhost',
-      numHands: 2,
+      numHands: 1,
       delegatePreference: 'CPU',
     });
     expect(workerCreate).toHaveBeenCalledTimes(1);
@@ -192,7 +187,6 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
       postMessage: (msg) => responses.push(msg),
     });
 
-    // Chưa init -> gửi frame phải đóng bitmap & phát dropped.
     const { bitmap: earlyFrame, closeSpy: earlyClose } = makeMockBitmap();
     await handler({ type: 'frame', frame: earlyFrame, t: 123 });
     expect(earlyClose).toHaveBeenCalledTimes(1);
@@ -201,14 +195,13 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
     await handler({
       type: 'init',
       origin: 'http://localhost',
-      numHands: 2,
+      numHands: 1,
       delegatePreference: 'CPU',
     });
     await handler({ type: 'dispose' });
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(responses[responses.length - 1]).toEqual({ type: 'disposed' });
 
-    // Kiểm tra disposeAndTerminateWorker: đợi ack disposed trước khi terminate.
     let terminated = false;
     const ackWorker: TerminableWorker = {
       onmessage: null,
@@ -226,15 +219,12 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
     expect(terminated).toBe(true);
     expect(ackWorker.onmessage).toBeNull();
 
-    // Kiểm tra fallback timeout khi Worker treo không trả disposed.
     vi.useFakeTimers();
     let hungTerminated = false;
     const hungWorker: TerminableWorker = {
       onmessage: null,
       onerror: null,
-      postMessage(): void {
-        // Không gửi lại disposed để kiểm chứng nhánh timeout.
-      },
+      postMessage(): void {},
       terminate(): void {
         hungTerminated = true;
       },
@@ -246,7 +236,7 @@ describe('Giao thức Worker P0-1, P0-3, P1-3 & probeWebGL2 P1-4', () => {
     expect(hungTerminated).toBe(true);
   });
 
-  it('P1-4: probeWebGL2 phát hiện đúng Worker vs DOM mà không cần cờ isModule và không tạo WebGL2 context thừa', () => {
+  it('P1-4: probeWebGL2 phát hiện đúng Worker vs DOM mà không tạo WebGL2 context thừa', () => {
     const getContextSpy = vi.fn();
     class FakeOffscreenCanvas {
       getContext(): unknown {

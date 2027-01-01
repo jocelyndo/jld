@@ -1,10 +1,5 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import {
-  createGpuSlowGuardState,
-  evaluateGpuSlowGuard,
-  resetGpuSlowGuardState,
-} from './delegate-guard';
-import {
   CpuFallbackRequiredError,
   createLandmarker,
   extractErrorParts,
@@ -89,7 +84,6 @@ export function createWorkerMessageHandler(
   let sessionGeneration = 0;
   let initAttempted = false;
   let autoFallbackActive = false;
-  const gpuGuard = createGpuSlowGuardState();
   const getNow = deps.now ?? (() => performance.now());
 
   return async (msg: WorkerRequest): Promise<void> => {
@@ -99,7 +93,6 @@ export function createWorkerMessageHandler(
       handle = undefined;
       lastTimestamp = -1;
       autoFallbackActive = false;
-      resetGpuSlowGuardState(gpuGuard);
       deps.postMessage({ type: 'disposed' });
       return;
     }
@@ -120,7 +113,6 @@ export function createWorkerMessageHandler(
         handle = undefined;
         lastTimestamp = -1;
         autoFallbackActive = false;
-        resetGpuSlowGuardState(gpuGuard);
         const created = await deps.createLandmarker({
           origin: msg.origin,
           isModule: true,
@@ -200,14 +192,6 @@ export function createWorkerMessageHandler(
         return category === 'Left' ? 'Left' : 'Right';
       });
 
-      const resultDelegate = handle.delegate;
-      const resultAutoFallback = autoFallbackActive;
-      const decision = evaluateGpuSlowGuard(gpuGuard, {
-        delegate: handle.delegate,
-        detectMs,
-        handCount: landmarks.length,
-      });
-
       deps.postMessage({
         type: 'result',
         landmarks,
@@ -215,21 +199,11 @@ export function createWorkerMessageHandler(
         capturedAtMs: t,
         ms: detectMs,
         detectMs,
-        delegate: resultDelegate,
-        autoFallback: resultAutoFallback,
+        delegate: handle.delegate,
+        autoFallback: autoFallbackActive,
         inputWidth,
         inputHeight,
       });
-
-      if (decision.shouldFallbackToCpu) {
-        const oldHandle = handle;
-        handle = undefined;
-        oldHandle.model.close();
-        deps.postMessage({
-          type: 'request-cpu-fallback',
-          reason: decision.reason ?? 'GPU chậm liên tiếp khi có tay',
-        });
-      }
     } catch (err: unknown) {
       const parts = extractErrorParts(err);
       deps.postMessage({

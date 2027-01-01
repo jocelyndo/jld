@@ -188,7 +188,8 @@ body {
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background: transparent;
   transform: scaleX(-1);
   opacity: 0;
   pointer-events: none;
@@ -290,27 +291,6 @@ body {
   backdrop-filter: blur(10px);
   font-size: 0.82rem;
   font-variant-numeric: tabular-nums;
-}
-
-.view-snap-pill {
-  position: absolute;
-  top: 62px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 14px;
-  border-radius: 999px;
-  border: 1.5px solid var(--ok);
-  background: var(--glass-bg);
-  color: var(--text);
-  backdrop-filter: blur(10px);
-  font-size: 0.84rem;
-  font-weight: 600;
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 5;
 }
 
 .undo-delete-wrap {

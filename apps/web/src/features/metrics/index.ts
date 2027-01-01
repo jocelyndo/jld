@@ -5,6 +5,30 @@ export const P95_QUANTILE = 0.95;
 
 export type RunModeLabel = 'Tắt' | 'Web Worker' | 'Luồng chính';
 
+export interface JldPerfTelemetry {
+  arMode: 'off' | 'camera' | 'cutout';
+  delegate: string;
+  numHands: 1 | 2;
+  inputWidth: number;
+  inputHeight: number;
+  videoWidth: number;
+  videoHeight: number;
+  pixelRatio: number;
+  fov: number;
+  cameraZ: number;
+  cameraY: number;
+  cameraFar: number;
+  renderFps: number;
+  overlayFps: number;
+  handHz: number;
+  detectMs: number;
+  detectP50Ms: number;
+  detectP95Ms: number;
+  loopMs: number;
+  reactRenderCount: number;
+  detectedHands: number;
+}
+
 export interface MetricsSnapshot {
   readonly modeLabel: RunModeLabel;
   readonly rafFps: number;

@@ -2,11 +2,9 @@
 import type { Vec3 } from '../../packages/geo-kernel/src/index';
 import {
   step,
-  type ActionLock,
   type Command,
   type GestureMachineState,
   type HandFrame,
-  type InteractionMode,
   type ObjectId,
   type SceneTarget,
 } from '../../packages/gesture-engine/src/index';
@@ -70,7 +68,6 @@ export function makeHandLandmarks(
     set(19, 0.57, -0.22, -0.42);
     set(20, 0.58, -0.32, -0.58);
   } else if (pose === 'point') {
-    // Chỉ 1 ngón trỏ thẳng, 3 ngón giữa–nhẫn–út gập sát
     set(4, -0.1, 0.4);
     set(6, -0.4, -0.45);
     set(7, -0.42, -0.75);
@@ -113,7 +110,6 @@ export function makeHandLandmarks(
     set(19, 0.46, 0.2);
     set(20, 0.42, 0.4);
   } else if (pose === 'pinch_cluster') {
-    // Chụm cụm 5 đầu ngón: khoảng cách Cái–Trỏ > 0.42 nhưng độ tụ cụm 5 ngón <= 0.42
     set(4, -0.26, -0.28);
     set(6, -0.32, -0.22);
     set(7, -0.08, -0.38);
@@ -128,7 +124,6 @@ export function makeHandLandmarks(
     set(19, 0.12, -0.28);
     set(20, -0.1, -0.38);
   } else {
-    // Dáng trung gian nghỉ (3 ngón mở lửng, ngón cái khép)
     set(4, 0.2, 0.35);
     set(6, -0.4, -0.45);
     set(7, -0.42, -0.75);
@@ -159,8 +154,7 @@ export function makeFrame(
   options?: {
     readonly targets?: readonly SceneTarget[];
     readonly activeObjectId?: ObjectId | null;
-    readonly actionLock?: ActionLock;
-    readonly interactionMode?: InteractionMode;
+    readonly enableRotate?: boolean;
   },
 ): HandFrame {
   return {
@@ -171,8 +165,7 @@ export function makeFrame(
     })),
     targets: options?.targets,
     activeObjectId: options?.activeObjectId,
-    actionLock: options?.actionLock,
-    interactionMode: options?.interactionMode,
+    enableRotate: options?.enableRotate,
   };
 }
 

@@ -1,36 +1,30 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  BRAKE_HOLD_MS,
   CORNER_DRAG_ENTER_RADIUS,
   createGestureState,
   IDLE_CORNER_DELETE_HINT,
   POINT_DWELL_MS,
   step,
-  type ActionLock,
   type Command,
   type CornerDeleteHint,
   type DeleteCorner,
   type GestureMachineState,
   type HandFrame,
   type HoloGestureKind,
-  type InteractionMode,
   type PoseKind,
   type ScreenPoint,
 } from '@jld/gesture-engine';
 import {
   computeScaledSize,
-  createGpuSlowGuardState,
-  createLandmarker,
-  decideMainRuntimeFailure,
-  evaluateGpuSlowGuard,
+  DEFAULT_DELEGATE_PREFERENCE,
+  DEFAULT_NUM_HANDS,
   extractErrorParts,
   formatDelegateLabel,
   HAND_CONNECTIONS,
-  hasHudMetricsChanged,
-  WORKER_INPUT_WIDTH_PX,
+  WORKER_INPUT_MAX_SIDE_PX,
   type DelegatePreference,
-  type LandmarkerHandle,
+  type HandCountOption,
 } from '../features/hand-input/landmarker';
 import { Spike } from '../features/hand-input/Spike';
 import type { WorkerPoint3D } from '../features/hand-input/worker';
@@ -38,10 +32,18 @@ import {
   createWorkerSupervisor,
   type WorkerSupervisor,
 } from '../features/hand-input/worker-supervisor';
+import {
+  computePercentile,
+  METRICS_WINDOW_SIZE,
+  P50_QUANTILE,
+  P95_QUANTILE,
+  type JldPerfTelemetry,
+} from '../features/metrics';
 import { bindPointerInput } from '../features/pointer-input';
 import {
   createHoloScene,
   DELETE_ANIM_DURATION_MS,
+  STAGE_CAMERA_CONFIG,
   type DeletedShapeSnapshot,
   type HandSampleInput,
   type HoloSceneViewport,
@@ -49,28 +51,25 @@ import {
   type ShapeKind,
 } from '../features/viewport-3d';
 import {
-  COLOR_HAND_BRAKE_RED,
   COLOR_HAND_DELETE_ORANGE,
   COLOR_HAND_PINCH_PURPLE,
   COLOR_HAND_POINT_CYAN,
   COLOR_HAND_ZOOM_EMERALD,
+  computeContainRect,
   resolveHand2DStyle,
   resolveLegendKey,
   type LegendColorKey,
 } from '../features/viewport-3d/hand-layout';
 
+declare global {
+  interface Window {
+    __JLD_PERF__?: JldPerfTelemetry;
+  }
+}
+
 type AppTab = 'stage' | 'spike';
 type ArVisualMode = 'off' | 'camera' | 'cutout';
-type TrackerRuntime = 'main' | 'worker';
 type BannerTone = 'idle' | 'loading' | 'active' | 'error';
-type TactileCue = 'grab' | 'release' | 'flick' | 'brake' | 'delete';
-
-interface RippleRing {
-  readonly x: number;
-  readonly y: number;
-  readonly bornMs: number;
-  readonly color: string;
-}
 
 interface DeletePulse {
   readonly corner: DeleteCorner;
@@ -80,54 +79,36 @@ interface DeletePulse {
 interface OverlayTelemetry {
   pointer: ScreenPoint | null;
   gestureKind: HoloGestureKind;
-  activeColorKey: LegendColorKey;
   activeTargetId: string | null;
-  hoveredId: string | null;
   lockout: boolean;
   dwellProgress: number;
   dwellTargetId: string | null;
   dwellSinceMs: number | null;
-  stillSinceMs: number | null;
-  brakeLatched: boolean;
   cornerDeleteHint: CornerDeleteHint;
   deletePulse: DeletePulse | null;
-  ripples: RippleRing[];
 }
 
-interface HudMetrics {
-  readonly renderFps: number;
-  readonly handHz: number;
-  readonly detectMs: number;
-  readonly loopMs: number;
-  readonly delegate: string;
+interface ZoomCapabilities extends MediaTrackCapabilities {
+  readonly zoom?: { readonly min?: number; readonly max?: number };
+}
+
+interface ZoomConstraintSet extends MediaTrackConstraintSet {
+  zoom?: number;
 }
 
 const CAMERA_IDEAL_WIDTH = 640;
-const CAMERA_IDEAL_HEIGHT = 480;
-const HUD_REFRESH_MS = 400;
-const HUD_MAX_DPR = 1.5;
-const VIEW_SNAP_BADGE_MS = 1200;
+const CAMERA_IDEAL_HEIGHT = 360;
+const CAMERA_IDEAL_FPS = 30;
+const HUD_REFRESH_MS = 500;
 const UNDO_DELETE_TOAST_MS = 4000;
-const RIPPLE_DURATION_MS = 340;
-const HUD_SLOW_SPEED_THRESHOLD = 0.25;
 const CORNER_HUD_BOTTOM_CLEARANCE_PX = 58;
 const ZOOM_IN_STEP = 1.18;
 const ZOOM_OUT_STEP = 0.85;
-const RUNTIME_SWITCH_RELEASE_SPEED_RAD_S = 100;
 const LINE_DASH_EMPTY: number[] = [];
 const LINE_DASH_CARRY: number[] = [5, 4];
-const LINE_DASH_FOCUS: number[] = [4, 5];
 const LINE_DASH_CORNER_ARC: number[] = [9, 6];
-const PALM_RING_INDICES: readonly number[] = [0, 5, 9, 13, 17];
 const THUMB_TIP_IDX = 4;
 const INDEX_TIP_IDX = 8;
-
-// Bảng màu cử chỉ khớp tuyệt đối giữa khung xương tay 2D và thanh chú thích
-const COLOR_POINT_CYAN = COLOR_HAND_POINT_CYAN;
-const COLOR_PINCH_PURPLE = COLOR_HAND_PINCH_PURPLE;
-const COLOR_ZOOM_EMERALD = COLOR_HAND_ZOOM_EMERALD;
-const COLOR_BRAKE_RED = COLOR_HAND_BRAKE_RED;
-const COLOR_DELETE_ORANGE = COLOR_HAND_DELETE_ORANGE;
 
 const SHAPE_BUTTONS: readonly {
   readonly kind: ShapeKind;
@@ -142,53 +123,45 @@ const SHAPE_BUTTONS: readonly {
 ];
 
 const COLOR_LEGEND: readonly {
-  readonly key: LegendColorKey;
+  readonly key: Exclude<LegendColorKey, 'none'>;
   readonly dot: string;
   readonly icon: string;
   readonly label: string;
 }[] = [
-  { key: 'point', dot: COLOR_POINT_CYAN, icon: '🔵', label: '1 ngón: Giữ 0,6s chọn & dời' },
-  { key: 'pinch', dot: COLOR_PINCH_PURPLE, icon: '🟣', label: '1 tay chụm: Xoay 360°' },
-  { key: 'zoom', dot: COLOR_ZOOM_EMERALD, icon: '🟢', label: '2 tay chụm: Zoom' },
-  { key: 'brake', dot: COLOR_BRAKE_RED, icon: '🔴', label: '5 ngón: Phanh' },
-  { key: 'delete', dot: COLOR_DELETE_ORANGE, icon: '🟠', label: 'Gạt 2 góc dưới: Xóa' },
-];
-
-const LOCK_OPTIONS: readonly { readonly id: ActionLock; readonly label: string }[] = [
-  { id: 'auto', label: '✨ 4 màu tự động' },
-  { id: 'move', label: '🔵 Chỉ Giữ & Dời' },
-  { id: 'rotate', label: '🟣 Chỉ Xoay 360°' },
-  { id: 'zoom', label: '🟢 Chỉ Zoom' },
+  { key: 'point', dot: COLOR_HAND_POINT_CYAN, icon: '🔵', label: '1 ngón: Giữ 0,6s chọn & dời' },
+  { key: 'pinch', dot: COLOR_HAND_PINCH_PURPLE, icon: '🟣', label: '1 tay chụm: Xoay nhẹ' },
+  { key: 'zoom', dot: COLOR_HAND_ZOOM_EMERALD, icon: '🟢', label: '2 tay chụm: Zoom' },
+  { key: 'delete', dot: COLOR_HAND_DELETE_ORANGE, icon: '🟠', label: 'Gạt 2 góc dưới: Xóa' },
 ];
 
 const DELEGATE_OPTIONS: readonly { readonly id: DelegatePreference; readonly label: string }[] = [
-  { id: 'AUTO', label: 'Tự động' },
+  { id: 'GPU', label: 'GPU (Mặc định)' },
   { id: 'CPU', label: 'CPU (WASM)' },
-  { id: 'GPU', label: 'GPU' },
 ];
 
-function computeCoverRect(
-  videoWidth: number,
-  videoHeight: number,
-  stageWidth: number,
-  stageHeight: number,
-): {
-  readonly offsetX: number;
-  readonly offsetY: number;
-  readonly drawWidth: number;
-  readonly drawHeight: number;
-} {
-  if (videoWidth <= 0 || videoHeight <= 0) {
-    return { offsetX: 0, offsetY: 0, drawWidth: stageWidth, drawHeight: stageHeight };
-  }
-  const scale = Math.max(stageWidth / videoWidth, stageHeight / videoHeight);
-  const drawWidth = videoWidth * scale;
-  const drawHeight = videoHeight * scale;
+function createInitialPerf(): JldPerfTelemetry {
   return {
-    offsetX: (stageWidth - drawWidth) / 2,
-    offsetY: (stageHeight - drawHeight) / 2,
-    drawWidth,
-    drawHeight,
+    arMode: 'off',
+    delegate: 'unknown',
+    numHands: DEFAULT_NUM_HANDS,
+    inputWidth: 0,
+    inputHeight: 0,
+    videoWidth: 0,
+    videoHeight: 0,
+    pixelRatio: 1,
+    fov: STAGE_CAMERA_CONFIG.fov,
+    cameraZ: STAGE_CAMERA_CONFIG.cameraZ,
+    cameraY: STAGE_CAMERA_CONFIG.cameraY,
+    cameraFar: STAGE_CAMERA_CONFIG.far,
+    renderFps: 0,
+    overlayFps: 0,
+    handHz: 0,
+    detectMs: 0,
+    detectP50Ms: 0,
+    detectP95Ms: 0,
+    loopMs: 0,
+    reactRenderCount: 0,
+    detectedHands: 0,
   };
 }
 
@@ -197,47 +170,41 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   const viewportHostRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hudCanvasRef = useRef<HTMLCanvasElement>(null);
+  const hudTextRef = useRef<HTMLSpanElement>(null);
+  const legendItemRefs = useRef<Partial<Record<Exclude<LegendColorKey, 'none'>, HTMLSpanElement | null>>>({});
   const sceneRef = useRef<HoloSceneViewport | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const scaleCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
   const supportsResizeBitmapRef = useRef<boolean>(true);
-  const autoCpuSessionRef = useRef<boolean>(false);
+  const undoTimerRef = useRef<number | null>(null);
+  const lastLegendKeyRef = useRef<LegendColorKey>('none');
+  const shapeCountRef = useRef<number>(2);
+  const reactRenderCountRef = useRef<number>(0);
+  const perfRef = useRef<JldPerfTelemetry>(createInitialPerf());
   const overlayRef = useRef<OverlayTelemetry>({
     pointer: null,
     gestureKind: 'idle',
-    activeColorKey: 'none',
     activeTargetId: null,
-    hoveredId: null,
     lockout: false,
     dwellProgress: 0,
     dwellTargetId: null,
     dwellSinceMs: null,
-    stillSinceMs: null,
-    brakeLatched: false,
     cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
     deletePulse: null,
-    ripples: [],
   });
-  const snapTimerRef = useRef<number | null>(null);
-  const lastSnapKeyRef = useRef<string | null>(null);
-  const undoTimerRef = useRef<number | null>(null);
-  const darkRef = useRef(dark);
-  darkRef.current = dark;
+
+  reactRenderCountRef.current += 1;
+  perfRef.current.reactRenderCount = reactRenderCountRef.current;
 
   const [arMode, setArMode] = useState<ArVisualMode>('off');
-  const [runtime, setRuntime] = useState<TrackerRuntime>('worker');
-  const [delegatePref, setDelegatePref] = useState<DelegatePreference>('AUTO');
-  const [interactionMode, setInteractionMode] = useState<InteractionMode>('direct');
-  const [actionLock, setActionLock] = useState<ActionLock>('auto');
-  const [snapBadge, setSnapBadge] = useState<string | null>(null);
+  const [numHands, setNumHands] = useState<HandCountOption>(DEFAULT_NUM_HANDS);
+  const [delegatePref, setDelegatePref] = useState<DelegatePreference>(DEFAULT_DELEGATE_PREFERENCE);
+  const [enableRotate, setEnableRotate] = useState<boolean>(true);
+  const [vertexLabelsOn, setVertexLabelsOn] = useState<boolean>(true);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [cssFullscreen, setCssFullscreen] = useState<boolean>(false);
   const [undoSnapshot, setUndoSnapshot] = useState<DeletedShapeSnapshot | null>(null);
-  const [soundOn, setSoundOn] = useState(true);
-  const [vertexLabelsOn, setVertexLabelsOn] = useState(true);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [cssFullscreen, setCssFullscreen] = useState(false);
-  const [activeLegend, setActiveLegend] = useState<LegendColorKey>('none');
   const [banner, setBanner] = useState<{
     readonly tone: BannerTone;
     readonly icon: string;
@@ -245,119 +212,62 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   }>({
     tone: 'idle',
     icon: '⏸',
-    text: 'Chọn 📷 AR Camera hoặc ✨ AR Tách nền · Mỗi cử chỉ có 1 màu tay cố định, không xung đột',
+    text: 'Chọn 📷 AR Camera hoặc ✨ AR Tách nền · Mặc định 1 tay GPU siêu mượt, gạt 2 góc dưới để xóa',
   });
   const [sceneSnapshot, setSceneSnapshot] = useState<SceneSnapshot>({
     shapes: [],
     activeId: null,
     hoveredId: null,
   });
-  const [metrics, setMetrics] = useState<HudMetrics>({
-    renderFps: 0,
-    handHz: 0,
-    detectMs: 0,
-    loopMs: 0,
-    delegate: '—',
-  });
 
-  const soundOnRef = useRef(soundOn);
-  soundOnRef.current = soundOn;
-  const actionLockRef = useRef<ActionLock>(actionLock);
-  actionLockRef.current = actionLock;
-  const interactionModeRef = useRef<InteractionMode>(interactionMode);
-  interactionModeRef.current = interactionMode;
-  const lastLegendRef = useRef<LegendColorKey>('none');
-
+  const enableRotateRef = useRef<boolean>(enableRotate);
+  enableRotateRef.current = enableRotate;
+  const arModeRef = useRef<ArVisualMode>(arMode);
+  arModeRef.current = arMode;
+  const numHandsRef = useRef<HandCountOption>(numHands);
+  numHandsRef.current = numHands;
   const cameraActive = arMode !== 'off';
   const showCameraFeed = arMode === 'camera';
-  const cameraActiveRef = useRef(cameraActive);
-  cameraActiveRef.current = cameraActive;
 
-  const playTactileSound = useCallback((cue: TactileCue): void => {
-    if (!soundOnRef.current || typeof AudioContext === 'undefined') {
-      return;
-    }
-    try {
-      let ctx = audioCtxRef.current;
-      if (!ctx) {
-        ctx = new AudioContext();
-        audioCtxRef.current = ctx;
-      }
-      if (ctx.state === 'suspended') {
-        void ctx.resume();
-      }
-      const now = ctx.currentTime;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-
-      if (cue === 'grab') {
-        osc.frequency.setValueAtTime(520, now);
-        osc.frequency.exponentialRampToValueAtTime(760, now + 0.036);
-        gain.gain.setValueAtTime(0.08, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-      } else if (cue === 'flick') {
-        osc.frequency.setValueAtTime(420, now);
-        osc.frequency.exponentialRampToValueAtTime(680, now + 0.045);
-        gain.gain.setValueAtTime(0.07, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
-      } else if (cue === 'brake') {
-        osc.frequency.setValueAtTime(240, now);
-        osc.frequency.exponentialRampToValueAtTime(140, now + 0.055);
-        gain.gain.setValueAtTime(0.09, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
-      } else if (cue === 'delete') {
-        osc.frequency.setValueAtTime(480, now);
-        osc.frequency.exponentialRampToValueAtTime(130, now + 0.085);
-        gain.gain.setValueAtTime(0.09, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
-      } else {
-        osc.frequency.setValueAtTime(360, now);
-        osc.frequency.exponentialRampToValueAtTime(250, now + 0.03);
-        gain.gain.setValueAtTime(0.05, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
-      }
-
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.1);
-    } catch (err: unknown) {
-      void err;
-    }
+  // Đồng bộ object telemetry ra window.__JLD_PERF__ tại chỗ (Zero-GC).
+  const publishPerf = useCallback((): void => {
+    const perf = perfRef.current;
+    perf.arMode = arModeRef.current;
+    perf.numHands = numHandsRef.current;
+    perf.reactRenderCount = reactRenderCountRef.current;
+    window.__JLD_PERF__ = perf;
   }, []);
 
-  const spawnRipple = useCallback((pt: ScreenPoint | null, color: string): void => {
-    if (!pt) {
+  const applyLegendHighlightDom = useCallback((nextKey: LegendColorKey): void => {
+    if (nextKey === lastLegendKeyRef.current) {
       return;
     }
-    overlayRef.current.ripples.push({
-      x: pt.x,
-      y: pt.y,
-      bornMs: performance.now(),
-      color,
-    });
+    lastLegendKeyRef.current = nextKey;
+    for (const item of COLOR_LEGEND) {
+      const el = legendItemRefs.current[item.key];
+      if (!el) {
+        continue;
+      }
+      const isActive = item.key === nextKey;
+      el.classList.toggle('legend-pill-active', isActive);
+      el.style.borderColor = isActive ? item.dot : '';
+      el.style.boxShadow = isActive ? '0 0 0 1px ' + item.dot : '';
+    }
   }, []);
 
   const clearOverlayCanvas = useCallback((): void => {
-    overlayRef.current = {
-      pointer: null,
-      gestureKind: 'idle',
-      activeColorKey: 'none',
-      activeTargetId: null,
-      hoveredId: null,
-      lockout: false,
-      dwellProgress: 0,
-      dwellTargetId: null,
-      dwellSinceMs: null,
-      stillSinceMs: null,
-      brakeLatched: false,
-      cornerDeleteHint: IDLE_CORNER_DELETE_HINT,
-      deletePulse: null,
-      ripples: [],
-    };
+    const ov = overlayRef.current;
+    ov.pointer = null;
+    ov.gestureKind = 'idle';
+    ov.activeTargetId = null;
+    ov.lockout = false;
+    ov.dwellProgress = 0;
+    ov.dwellTargetId = null;
+    ov.dwellSinceMs = null;
+    ov.cornerDeleteHint = IDLE_CORNER_DELETE_HINT;
+    ov.deletePulse = null;
+    applyLegendHighlightDom('none');
     sceneRef.current?.setHandFrame(null);
-    sceneRef.current?.setPointerHint(null);
     sceneRef.current?.setRotationSession(null);
     const canvas = hudCanvasRef.current;
     if (!canvas) {
@@ -367,7 +277,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     if (ctx) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
-  }, []);
+  }, [applyLegendHighlightDom]);
 
   const stopCameraTracks = useCallback((): void => {
     const stream = streamRef.current;
@@ -381,36 +291,15 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     clearOverlayCanvas();
   }, [clearOverlayCanvas]);
 
-  const dispatchCommand = useCallback(
-    (cmd: Command): void => {
-      sceneRef.current?.applyCommand(cmd);
-      if (cmd.kind === 'grab') {
-        playTactileSound('grab');
-        spawnRipple(
-          cmd.points[0] ?? null,
-          cmd.points.length >= 2 ? COLOR_ZOOM_EMERALD : COLOR_POINT_CYAN,
-        );
-      } else if (cmd.kind === 'flick') {
-        playTactileSound('flick');
-      } else if (cmd.kind === 'delete') {
-        playTactileSound('delete');
-        overlayRef.current.deletePulse = {
-          corner: cmd.corner,
-          bornMs: performance.now(),
-        };
-        spawnRipple(
-          { x: cmd.corner === 'bottom_left' ? 0.05 : 0.95, y: 0.88 },
-          COLOR_DELETE_ORANGE,
-        );
-      } else if (cmd.kind === 'brake') {
-        playTactileSound('brake');
-        spawnRipple(overlayRef.current.pointer, COLOR_BRAKE_RED);
-      } else if (cmd.kind === 'release') {
-        playTactileSound('release');
-      }
-    },
-    [playTactileSound, spawnRipple],
-  );
+  const dispatchCommand = useCallback((cmd: Command): void => {
+    sceneRef.current?.applyCommand(cmd);
+    if (cmd.kind === 'delete') {
+      overlayRef.current.deletePulse = {
+        corner: cmd.corner,
+        bornMs: performance.now(),
+      };
+    }
+  }, []);
 
   useEffect(() => {
     const onFsChange = (): void => {
@@ -460,33 +349,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       host,
       dark ? 'dark' : 'light',
       (snap) => {
+        shapeCountRef.current = snap.shapes.length;
         setSceneSnapshot(snap);
-      },
-      (snapEvent) => {
-        if (!snapEvent) {
-          if (lastSnapKeyRef.current !== null) {
-            lastSnapKeyRef.current = null;
-            if (snapTimerRef.current !== null) {
-              window.clearTimeout(snapTimerRef.current);
-              snapTimerRef.current = null;
-            }
-            setSnapBadge(null);
-          }
-          return;
-        }
-        const nextKey = snapEvent.shapeId + ':' + snapEvent.presetId;
-        if (nextKey === lastSnapKeyRef.current) {
-          return;
-        }
-        lastSnapKeyRef.current = nextKey;
-        setSnapBadge(snapEvent.presetLabel);
-        if (snapTimerRef.current !== null) {
-          window.clearTimeout(snapTimerRef.current);
-        }
-        snapTimerRef.current = window.setTimeout(() => {
-          snapTimerRef.current = null;
-          setSnapBadge(null);
-        }, VIEW_SNAP_BADGE_MS);
       },
       (deleted) => {
         if (undoTimerRef.current !== null) {
@@ -500,48 +364,58 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       },
     );
     sceneRef.current = holoScene;
-    setSceneSnapshot(holoScene.getSnapshot());
+    const initSnap = holoScene.getSnapshot();
+    shapeCountRef.current = initSnap.shapes.length;
+    setSceneSnapshot(initSnap);
+    publishPerf();
 
     const unbindPointer = bindPointerInput(host, {
       onCommand: (cmd) => holoScene.applyCommand(cmd),
       onPick: (x, y) => holoScene.pickAtClientPoint(x, y),
     });
 
-    const fpsTimer = window.setInterval(() => {
-      if (cameraActiveRef.current) {
+    const idleHudTimer = window.setInterval(() => {
+      if (arModeRef.current !== 'off') {
         return;
       }
       const m = holoScene.getMetrics();
-      setMetrics((prev) => {
-        const next: HudMetrics = { ...prev, renderFps: m.fps };
-        return hasHudMetricsChanged(prev, next) ? next : prev;
-      });
+      const perf = perfRef.current;
+      perf.renderFps = m.fps;
+      perf.overlayFps = m.overlayFps;
+      perf.pixelRatio = m.pixelRatio;
+      perf.fov = m.fov;
+      perf.cameraZ = m.cameraZ;
+      perf.cameraY = m.cameraY;
+      perf.cameraFar = m.cameraFar;
+      publishPerf();
+      if (hudTextRef.current) {
+        hudTextRef.current.textContent =
+          '3D: ' + m.fps.toFixed(0) + ' FPS · ' + String(shapeCountRef.current) + ' hình';
+      }
     }, HUD_REFRESH_MS);
 
     return () => {
-      if (snapTimerRef.current !== null) {
-        window.clearTimeout(snapTimerRef.current);
-        snapTimerRef.current = null;
-      }
       if (undoTimerRef.current !== null) {
         window.clearTimeout(undoTimerRef.current);
         undoTimerRef.current = null;
       }
-      window.clearInterval(fpsTimer);
+      window.clearInterval(idleHudTimer);
       unbindPointer();
       holoScene.dispose();
       sceneRef.current = null;
     };
-  }, []);
+  }, [publishPerf]);
 
   useEffect(() => {
     sceneRef.current?.setTheme(dark ? 'dark' : 'light');
   }, [dark]);
 
   useEffect(() => {
+    const active = arMode !== 'off';
+    sceneRef.current?.setArActive(active);
     sceneRef.current?.setStudioFloorVisible(arMode !== 'camera');
-    sceneRef.current?.setArCameraMode(arMode === 'camera');
-  }, [arMode]);
+    publishPerf();
+  }, [arMode, publishPerf]);
 
   useEffect(() => {
     sceneRef.current?.setVertexLabelsVisible(vertexLabelsOn);
@@ -550,11 +424,10 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
   useEffect(() => {
     return () => {
       stopCameraTracks();
-      void audioCtxRef.current?.close();
     };
   }, [stopCameraTracks]);
 
-  // Luồng nhận tay Real-Time chạy trong CÙNG 1 vòng rAF của Three.js (hỗ trợ ⚡ Siêu nhạy GPU & ⚙ Worker)
+  // Pipeline duy nhất: 1 ES Module Worker (GPU mặc định, kích hoạt trực tiếp qua rVFC, 0 React re-render)
   useEffect(() => {
     if (!cameraActive) {
       sceneRef.current?.setFrameHook(null);
@@ -565,15 +438,15 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     let dead = false;
     let recovering = false;
     let vfcId: number | null = null;
-    let videoFrameSeq = 0;
-    let lastProcessedSeq = -1;
     let lastVideoTime = -1;
-    let lastDetectTimestamp = -1;
     let lastProcessedTimestamp = -1;
     let detectCount = 0;
     let lastDetectMs = 0;
     let lastLoopMs = 0;
-    let lastDelegate = 'Đang khởi tạo…';
+    let lastDelegate = 'unknown';
+    let lastInputWidth = 0;
+    let lastInputHeight = 0;
+    let lastDetectedHands = 0;
     let lastHudTick = performance.now();
     let hudDirty = false;
     let hudCtx: CanvasRenderingContext2D | null = null;
@@ -581,10 +454,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
     let hudWidth = Math.max(1, hudCanvasRef.current?.clientWidth ?? 1);
     let hudHeight = Math.max(1, hudCanvasRef.current?.clientHeight ?? 1);
     let supervisor: WorkerSupervisor | undefined;
-    let mainHandle: LandmarkerHandle | undefined;
-    let mainCpuFallbackUsed = false;
-    const mainGpuGuard = createGpuSlowGuardState();
     let gestureState: GestureMachineState = createGestureState('explore', true);
+    const detectMsWindow: number[] = [];
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const hudResizeObserver = new ResizeObserver(() => {
       const canvas = hudCanvasRef.current;
@@ -609,19 +480,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ?? false;
     if (alreadyLive) {
       clearOverlayCanvas();
-      sceneRef.current?.applyCommand({
-        kind: 'release',
-        releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
-      });
-      lastLegendRef.current = 'none';
-      setActiveLegend('none');
+      sceneRef.current?.applyCommand({ kind: 'release' });
     }
     setBanner({
       tone: 'loading',
       icon: '⏳',
       text: alreadyLive
-        ? 'Đang chuyển chế độ xử lý tay…'
-        : 'Đang mở camera & khởi tạo nhận diện tay Real-Time…',
+        ? 'Đang khởi tạo lại Worker nhận diện tay…'
+        : 'Đang mở camera 16:9 góc rộng & khởi tạo Worker GPU…',
     });
 
     const cancelVfc = (): void => {
@@ -630,17 +496,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         video.cancelVideoFrameCallback(vfcId);
       }
       vfcId = null;
-    };
-
-    const scheduleVfc = (): void => {
-      const video = videoRef.current;
-      if (dead || !video || typeof video.requestVideoFrameCallback !== 'function') {
-        return;
-      }
-      vfcId = video.requestVideoFrameCallback(() => {
-        videoFrameSeq += 1;
-        scheduleVfc();
-      });
     };
 
     const ensureScaleCanvas = (
@@ -686,55 +541,120 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       return createImageBitmap(video);
     };
 
+    const dispatchVideoFrame = (video: HTMLVideoElement): void => {
+      if (
+        dead ||
+        recovering ||
+        document.hidden ||
+        !supervisor ||
+        !supervisor.canAcceptFrame() ||
+        video.paused ||
+        video.ended ||
+        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+        video.videoWidth === 0 ||
+        video.videoHeight === 0
+      ) {
+        return;
+      }
+      const captureToken = supervisor.beginFrameCapture();
+      if (captureToken === null) {
+        return;
+      }
+      const activeSupervisor = supervisor;
+      const scaled = computeScaledSize(
+        video.videoWidth,
+        video.videoHeight,
+        WORKER_INPUT_MAX_SIDE_PX,
+      );
+      const captureStartedAt = performance.now();
+      createScaledBitmap(video, scaled.width, scaled.height)
+        .then((frame) => {
+          if (dead || activeSupervisor !== supervisor) {
+            activeSupervisor.abortFrameCapture(captureToken);
+            frame.close();
+            return;
+          }
+          activeSupervisor.sendCapturedFrame(captureToken, frame, captureStartedAt);
+        })
+        .catch((err: unknown) => {
+          activeSupervisor.abortFrameCapture(captureToken);
+          if (!dead) {
+            const parts = extractErrorParts(err);
+            shutdownCamera(
+              'error',
+              '⚠️',
+              'Lỗi khung hình (' + parts.name + ': ' + parts.message + ') · Chuyển chuột/cảm ứng',
+            );
+          }
+        });
+    };
+
+    const scheduleVfc = (): void => {
+      const video = videoRef.current;
+      if (dead || !video || typeof video.requestVideoFrameCallback !== 'function') {
+        return;
+      }
+      vfcId = video.requestVideoFrameCallback(() => {
+        if (dead) {
+          return;
+        }
+        dispatchVideoFrame(video);
+        scheduleVfc();
+      });
+    };
+
     const processDetectedHands = (
       rawLandmarks: readonly (readonly WorkerPoint3D[])[],
       rawHandednesses: readonly ('Left' | 'Right')[],
       elapsedMs: number,
       loopMs: number,
       delegate: string,
-      nowMs: number,
+      inputWidth: number,
+      inputHeight: number,
+      capturedAtMs: number,
     ): void => {
       detectCount += 1;
       lastDetectMs = elapsedMs;
       lastLoopMs = loopMs;
       lastDelegate = delegate;
+      lastInputWidth = inputWidth;
+      lastInputHeight = inputHeight;
+      lastDetectedHands = rawLandmarks.length;
+      detectMsWindow.push(elapsedMs);
+      if (detectMsWindow.length > METRICS_WINDOW_SIZE) {
+        detectMsWindow.shift();
+      }
 
       const videoEl = videoRef.current;
       const stageW = hudWidth;
       const stageH = hudHeight;
-      const cover = computeCoverRect(
-        videoEl?.videoWidth ?? 640,
-        videoEl?.videoHeight ?? 480,
+      const contain = computeContainRect(
+        videoEl?.videoWidth ?? CAMERA_IDEAL_WIDTH,
+        videoEl?.videoHeight ?? CAMERA_IDEAL_HEIGHT,
         stageW,
         stageH,
       );
 
-      const zScale = cover.drawWidth / stageW;
+      const zScale = contain.drawWidth / stageW;
       const aspectRatio = stageW / stageH;
       const viewportHands = rawLandmarks.map((hand, idx) => {
         const rawHanded = rawHandednesses[idx] ?? 'Right';
         const handedness: 'Left' | 'Right' = rawHanded === 'Left' ? 'Right' : 'Left';
         return {
           handedness,
-          landmarks: hand.map((pt) => {
-            const mirroredX = 1 - pt.x;
-            return {
-              x: (cover.offsetX + mirroredX * cover.drawWidth) / stageW,
-              y: (cover.offsetY + pt.y * cover.drawHeight) / stageH,
-              z: pt.z * zScale,
-            };
-          }),
+          landmarks: hand.map((pt) => ({
+            x: (contain.offsetX + (1 - pt.x) * contain.drawWidth) / stageW,
+            y: (contain.offsetY + pt.y * contain.drawHeight) / stageH,
+            z: pt.z * zScale,
+          })),
         };
       });
 
       const currentScene = sceneRef.current;
       const targets = currentScene?.getProjectedTargets() ?? [];
-      const snapshot = currentScene?.getSnapshot();
-      const activeObjectId = snapshot?.activeId ?? null;
-      const lock = actionLockRef.current;
-
+      const activeObjectId = currentScene?.getSnapshot().activeId ?? null;
       const safeStepMs =
-        nowMs > lastProcessedTimestamp ? nowMs : lastProcessedTimestamp + 0.01;
+        capturedAtMs > lastProcessedTimestamp ? capturedAtMs : lastProcessedTimestamp + 0.01;
       lastProcessedTimestamp = safeStepMs;
 
       const frame: HandFrame = {
@@ -743,8 +663,7 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         aspectRatio,
         targets,
         activeObjectId,
-        actionLock: lock,
-        interactionMode: interactionModeRef.current,
+        enableRotate: enableRotateRef.current,
       };
 
       const out = step(gestureState, frame);
@@ -754,10 +673,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         dispatchCommand(cmd);
       }
 
-      const hoveredId = gestureState.internal?.hoveredId ?? null;
       const gestureKind: HoloGestureKind = gestureState.internal?.gestureKind ?? 'idle';
       const activeTargetId = gestureState.activeTargetId ?? gestureState.internal?.targetId ?? null;
-
       currentScene?.setRotationSession(gestureKind === 'pinch_rotate' ? activeTargetId : null);
 
       const pointerFilter = gestureState.internal?.pointer ?? null;
@@ -765,7 +682,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         viewportHands.length > 0 && pointerFilter
           ? { x: pointerFilter.x.x, y: pointerFilter.y.x }
           : null;
-      currentScene?.setPointerHint(pointerPt);
 
       const tracks = gestureState.internal?.tracks;
       const primaryKey = gestureState.internal?.primaryHandedness ?? null;
@@ -795,156 +711,68 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         handSamples.length > 0
           ? {
               hands: handSamples,
-              captureTimestampMs: nowMs,
+              captureTimestampMs: capturedAtMs,
               isTwoHandZoom: gestureKind === 'two_hand_zoom',
-              actionLock: lock,
               gestureKind,
               aspectRatio,
               lockout: pinchLockout,
             }
           : null,
+        reducedMotion,
       );
 
       const primaryPose: PoseKind = handSamples[0]?.pose ?? 'none';
-      const brakeLatched = gestureState.internal?.brakeLatched ?? false;
-      const cornerDeleteHint =
-        gestureState.cornerDeleteHint ??
-        gestureState.internal?.cornerDeleteHint ??
-        IDLE_CORNER_DELETE_HINT;
-      const legendKey = resolveLegendKey(
-        gestureKind,
-        primaryPose,
-        lock,
-        pinchLockout,
-        brakeLatched,
-      );
-      const dwellProgress =
-        gestureState.dwellProgress ?? gestureState.internal?.dwellProgress ?? 0;
-      const dwellTargetId =
-        gestureState.dwellTargetId ?? gestureState.internal?.dwellTargetId ?? null;
-
       const ov = overlayRef.current;
       ov.pointer = pointerPt;
       ov.gestureKind = gestureKind;
-      ov.activeColorKey = legendKey;
       ov.activeTargetId = activeTargetId;
-      ov.hoveredId = hoveredId;
       ov.lockout = pinchLockout;
-      ov.dwellProgress = dwellProgress;
-      ov.dwellTargetId = dwellTargetId;
+      ov.dwellProgress = gestureState.dwellProgress ?? gestureState.internal?.dwellProgress ?? 0;
+      ov.dwellTargetId = gestureState.dwellTargetId ?? gestureState.internal?.dwellTargetId ?? null;
       ov.dwellSinceMs = gestureState.internal?.dwellSinceMs ?? null;
-      ov.stillSinceMs = gestureState.internal?.stillSinceMs ?? null;
-      ov.brakeLatched = brakeLatched;
-      ov.cornerDeleteHint = cornerDeleteHint;
+      ov.cornerDeleteHint =
+        gestureState.cornerDeleteHint ??
+        gestureState.internal?.cornerDeleteHint ??
+        IDLE_CORNER_DELETE_HINT;
 
-      if (legendKey !== lastLegendRef.current) {
-        lastLegendRef.current = legendKey;
-        setActiveLegend(legendKey);
-      }
+      applyLegendHighlightDom(
+        resolveLegendKey(gestureKind, primaryPose, enableRotateRef.current, pinchLockout),
+      );
     };
 
+    // Vẽ tay 2D kiểu 1-pass siêu nhẹ: DPR=1, 0 shadowBlur, 0 gradient, Zero-GC.
     const drawHoloOverlay = (nowMs: number): void => {
       const canvas = hudCanvasRef.current;
       if (!canvas) {
         return;
       }
-      const dpr = Math.min(window.devicePixelRatio || 1, HUD_MAX_DPR);
       const stageW = hudWidth;
       const stageH = hudHeight;
-      const targetW = Math.round(stageW * dpr);
-      const targetH = Math.round(stageH * dpr);
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
+      if (canvas.width !== stageW || canvas.height !== stageH) {
+        canvas.width = stageW;
+        canvas.height = stageH;
         hudDirty = true;
       }
 
       const ov = overlayRef.current;
-      const {
-        pointer,
-        gestureKind,
-        activeTargetId,
-        hoveredId,
-        lockout,
-        dwellProgress,
-        dwellTargetId,
-        dwellSinceMs,
-        stillSinceMs,
-        brakeLatched,
-        cornerDeleteHint,
-        ripples,
-      } = ov;
-
       if (ov.deletePulse !== null && nowMs - ov.deletePulse.bornMs >= DELETE_ANIM_DURATION_MS) {
         ov.deletePulse = null;
-      }
-
-      // Nén mảng ripples tại chỗ (Zero-GC trong rAF).
-      if (ripples.length > 0) {
-        let writeIdx = 0;
-        for (let i = 0; i < ripples.length; i += 1) {
-          const r = ripples[i];
-          if (r && !reducedMotion && nowMs - r.bornMs < RIPPLE_DURATION_MS) {
-            ripples[writeIdx] = r;
-            writeIdx += 1;
-          }
-        }
-        ripples.length = writeIdx;
       }
 
       const telemetry = sceneRef.current?.getHandTelemetry();
       const renderedHands = telemetry?.hands ?? [];
       const handCount = renderedHands.length;
-      const pinchCenters = telemetry?.pinchCenters ?? [];
-      const leftPinch = pinchCenters[0];
-      const rightPinch = pinchCenters[1];
-      const primaryAnchor = telemetry?.primaryPointer ?? pointer;
-
-      const hasTwoHandLine =
-        gestureKind === 'two_hand_zoom' && leftPinch !== undefined && rightPinch !== undefined;
-      const hasCarryLine =
-        (gestureKind === 'point_carry' || gestureKind === 'corner_delete') &&
-        primaryAnchor !== null &&
-        activeTargetId !== null;
-      const hasFocusLine =
-        interactionModeRef.current === 'focus' &&
-        gestureKind === 'pinch_rotate' &&
-        activeTargetId !== null &&
-        handCount > 0;
-      const isSlow = (telemetry?.primarySpeed ?? 0) <= HUD_SLOW_SPEED_THRESHOLD;
+      const showCornerArcs = ov.cornerDeleteHint.active || ov.deletePulse !== null;
+      const primaryAnchor = telemetry?.primaryPointer ?? ov.pointer;
       const hasDwellRing =
-        isSlow &&
         primaryAnchor !== null &&
-        dwellTargetId !== null &&
-        (gestureKind === 'dwell' || dwellProgress > 0.02);
-      const hasBrakeCandidate =
-        isSlow && primaryAnchor !== null && !hasDwellRing && telemetry?.primaryPose === 'open';
-      const activeMoving = sceneRef.current?.getMetrics().activeMoving ?? false;
-      const hasValidBrakeTarget = hoveredId !== null || activeMoving;
-      const liveBrake =
-        brakeLatched || gestureKind === 'brake'
-          ? 1
-          : hasBrakeCandidate && hasValidBrakeTarget && stillSinceMs !== null
-            ? Math.min(1, Math.max(0, (nowMs - stillSinceMs) / BRAKE_HOLD_MS))
-            : 0;
-      const brakeActive = liveBrake > 0.05;
-      const showCornerArcs = cornerDeleteHint.active || ov.deletePulse !== null;
+        ov.dwellTargetId !== null &&
+        (ov.gestureKind === 'dwell' || ov.dwellProgress > 0.02);
 
-      const needDraw =
-        handCount > 0 ||
-        showCornerArcs ||
-        ripples.length > 0 ||
-        hasTwoHandLine ||
-        hasCarryLine ||
-        hasFocusLine ||
-        hasDwellRing ||
-        brakeActive;
-
-      if (!needDraw) {
+      if (handCount === 0 && !showCornerArcs && !hasDwellRing) {
         if (hudDirty) {
           const clearCtx = getHudCtx(canvas);
           if (clearCtx) {
-            clearCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
             clearCtx.clearRect(0, 0, stageW, stageH);
           }
           hudDirty = false;
@@ -957,12 +785,9 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         return;
       }
       hudDirty = true;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, stageW, stageH);
 
-      const activeCenter = sceneRef.current?.getActiveScreenCenter() ?? null;
-
-      // 1. Hai vòng cung năng lượng Sci-Fi ở góc Dưới-Trái / Dưới-Phải (chỉ hiện khi đang nắm/gạt hình; cắt né thanh đáy 58px).
+      // 1. Vòng cung góc xóa Dưới-Trái / Dưới-Phải (chỉ hiện khi đang giữ/kéo hình, né thanh đáy 58px)
       if (showCornerArcs) {
         const minSide = Math.min(stageW, stageH);
         const arcRadius = Math.max(76, CORNER_DRAG_ENTER_RADIUS * minSide);
@@ -971,16 +796,16 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           pulse !== null ? Math.max(0, 1 - (nowMs - pulse.bornMs) / DELETE_ANIM_DURATION_MS) : 0;
         const leftIntensity =
           pulse?.corner === 'bottom_left'
-            ? Math.max(cornerDeleteHint.leftIntensity, pulseFade)
-            : cornerDeleteHint.leftIntensity;
+            ? Math.max(ov.cornerDeleteHint.leftIntensity, pulseFade)
+            : ov.cornerDeleteHint.leftIntensity;
         const rightIntensity =
           pulse?.corner === 'bottom_right'
-            ? Math.max(cornerDeleteHint.rightIntensity, pulseFade)
-            : cornerDeleteHint.rightIntensity;
+            ? Math.max(ov.cornerDeleteHint.rightIntensity, pulseFade)
+            : ov.cornerDeleteHint.rightIntensity;
         const leftTargeted =
-          cornerDeleteHint.targetCorner === 'bottom_left' || pulse?.corner === 'bottom_left';
+          ov.cornerDeleteHint.targetCorner === 'bottom_left' || pulse?.corner === 'bottom_left';
         const rightTargeted =
-          cornerDeleteHint.targetCorner === 'bottom_right' || pulse?.corner === 'bottom_right';
+          ov.cornerDeleteHint.targetCorner === 'bottom_right' || pulse?.corner === 'bottom_right';
         const safeBottomY = Math.max(0, stageH - CORNER_HUD_BOTTOM_CLEARANCE_PX);
 
         ctx.save();
@@ -988,67 +813,32 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         ctx.rect(0, 0, stageW, safeBottomY);
         ctx.clip();
 
-        const drawCornerArc = (
-          cx: number,
-          cy: number,
-          startAngle: number,
-          endAngle: number,
-          intensity: number,
-          targeted: boolean,
-        ): void => {
-          if (intensity <= 0.02) {
-            return;
-          }
+        if (leftIntensity > 0.02) {
           ctx.beginPath();
-          ctx.moveTo(cx, cy);
-          ctx.arc(cx, cy, arcRadius, startAngle, endAngle);
-          ctx.closePath();
-          ctx.fillStyle = targeted
-            ? 'rgba(255, 87, 34, 0.22)'
-            : 'rgba(249, 115, 22, ' + (0.04 + intensity * 0.09).toFixed(3) + ')';
-          ctx.fill();
-
-          ctx.beginPath();
-          ctx.arc(cx, cy, arcRadius, startAngle, endAngle);
-          ctx.strokeStyle = targeted
-            ? COLOR_DELETE_ORANGE
-            : 'rgba(249, 115, 22, ' + (0.24 + intensity * 0.56).toFixed(3) + ')';
-          ctx.lineWidth = targeted ? 3.4 : 2.0;
-          ctx.setLineDash(targeted ? LINE_DASH_EMPTY : LINE_DASH_CORNER_ARC);
-          ctx.stroke();
-          ctx.setLineDash(LINE_DASH_EMPTY);
-
-          ctx.beginPath();
-          ctx.arc(cx, cy, arcRadius * 0.72, startAngle, endAngle);
-          ctx.strokeStyle = targeted ? '#FDBA74' : 'rgba(251, 146, 60, 0.24)';
-          ctx.lineWidth = targeted ? 2.0 : 1.2;
-          ctx.stroke();
-        };
-
-        drawCornerArc(0, stageH, -Math.PI / 2, 0, leftIntensity, leftTargeted);
-        drawCornerArc(stageW, stageH, -Math.PI, -Math.PI / 2, rightIntensity, rightTargeted);
-        ctx.restore();
-
-        if (cornerDeleteHint.targetCorner !== null && activeCenter !== null) {
-          const tx = cornerDeleteHint.targetCorner === 'bottom_left' ? 28 : stageW - 28;
-          const ty = Math.max(24, safeBottomY - 18);
-          ctx.beginPath();
-          ctx.moveTo(activeCenter.x * stageW, activeCenter.y * stageH);
-          ctx.lineTo(tx, ty);
-          ctx.strokeStyle = 'rgba(255, 87, 34, 0.72)';
-          ctx.lineWidth = 2.0;
-          ctx.setLineDash(LINE_DASH_CARRY);
+          ctx.arc(0, stageH, arcRadius, -Math.PI / 2, 0);
+          ctx.strokeStyle = leftTargeted ? COLOR_HAND_DELETE_ORANGE : 'rgba(249, 115, 22, 0.52)';
+          ctx.lineWidth = leftTargeted ? 3.2 : 2.0;
+          ctx.setLineDash(leftTargeted ? LINE_DASH_EMPTY : LINE_DASH_CORNER_ARC);
           ctx.stroke();
           ctx.setLineDash(LINE_DASH_EMPTY);
         }
+        if (rightIntensity > 0.02) {
+          ctx.beginPath();
+          ctx.arc(stageW, stageH, arcRadius, -Math.PI, -Math.PI / 2);
+          ctx.strokeStyle = rightTargeted ? COLOR_HAND_DELETE_ORANGE : 'rgba(249, 115, 22, 0.52)';
+          ctx.lineWidth = rightTargeted ? 3.2 : 2.0;
+          ctx.setLineDash(rightTargeted ? LINE_DASH_EMPTY : LINE_DASH_CORNER_ARC);
+          ctx.stroke();
+          ctx.setLineDash(LINE_DASH_EMPTY);
+        }
+        ctx.restore();
       }
 
-      // 2. Vẽ khung xương bàn tay 2D sắc nét trên cả AR Tách nền & AR Camera (Zero-ShadowBlur, 1 nguồn tọa độ lọc).
-      const themeMode = darkRef.current ? 'dark' : 'light';
-      const isTwoHandZoom = gestureKind === 'two_hand_zoom';
-      const cornerArmed = cornerDeleteHint.targetCorner !== null;
+      // 2. Khung xương tay 2D kiểu 1-pass (1 stroke xương + 1 fill khớp, vàng #FACC15 mặc định)
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
+      const isTwoHandZoom = ov.gestureKind === 'two_hand_zoom';
+      const cornerArmed = ov.cornerDeleteHint.targetCorner !== null;
 
       for (let hIdx = 0; hIdx < handCount; hIdx += 1) {
         const hand = renderedHands[hIdx];
@@ -1058,40 +848,14 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         const pts = hand.landmarks;
         const style = resolveHand2DStyle({
           pose: hand.pose,
-          gestureKind,
+          gestureKind: ov.gestureKind,
           isPrimaryHand: hand.isPrimary,
           isTwoHandZoom,
-          actionLock: actionLockRef.current,
-          lockout,
-          brakeActive,
+          enableRotate: enableRotateRef.current,
+          lockout: ov.lockout,
           cornerDeleteArmed: cornerArmed,
-          theme: themeMode,
         });
 
-        // Đa giác lòng bàn tay mờ nhẹ
-        ctx.beginPath();
-        let palmStarted = false;
-        for (let k = 0; k < PALM_RING_INDICES.length; k += 1) {
-          const pt = pts[PALM_RING_INDICES[k] ?? 0];
-          if (!pt) {
-            continue;
-          }
-          const sx = pt.x * stageW;
-          const sy = pt.y * stageH;
-          if (!palmStarted) {
-            ctx.moveTo(sx, sy);
-            palmStarted = true;
-          } else {
-            ctx.lineTo(sx, sy);
-          }
-        }
-        if (palmStarted) {
-          ctx.closePath();
-          ctx.fillStyle = style.palmFillRgba;
-          ctx.fill();
-        }
-
-        // Gộp 21 đoạn xương vào 1 path duy nhất với 3 pass (glow -> viền tương phản tối -> lõi sắc nét)
         ctx.beginPath();
         for (let cIdx = 0; cIdx < HAND_CONNECTIONS.length; cIdx += 1) {
           const pair = HAND_CONNECTIONS[cIdx];
@@ -1106,151 +870,56 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           ctx.moveTo(a.x * stageW, a.y * stageH);
           ctx.lineTo(b.x * stageW, b.y * stageH);
         }
-        ctx.strokeStyle = style.glowRgba;
-        ctx.lineWidth = 7.2;
-        ctx.stroke();
-
-        ctx.strokeStyle = style.casingRgba;
-        ctx.lineWidth = 4.6;
-        ctx.stroke();
-
         ctx.strokeStyle = style.strokeHex;
-        ctx.lineWidth = 2.4;
+        ctx.lineWidth = 2.6;
         ctx.stroke();
 
-        // 21 khớp tay sắc nét
+        ctx.beginPath();
         for (let j = 0; j < pts.length; j += 1) {
           const pt = pts[j];
           if (!pt) {
             continue;
           }
-          const isTip = j === THUMB_TIP_IDX || j === INDEX_TIP_IDX;
-          const radius = isTip ? 4.2 : 2.6;
+          const r = j === THUMB_TIP_IDX || j === INDEX_TIP_IDX ? 4.2 : 2.6;
           const px = pt.x * stageW;
           const py = pt.y * stageH;
-          ctx.beginPath();
-          ctx.arc(px, py, radius + 1.1, 0, Math.PI * 2);
-          ctx.fillStyle = style.casingRgba;
-          ctx.fill();
-
-          ctx.beginPath();
-          ctx.arc(px, py, radius, 0, Math.PI * 2);
-          ctx.fillStyle = isTip ? style.jointFillHex : style.strokeHex;
-          ctx.fill();
+          ctx.moveTo(px + r, py);
+          ctx.arc(px, py, r, 0, Math.PI * 2);
         }
+        ctx.fillStyle = style.jointFillHex;
+        ctx.fill();
+      }
 
-        // Điểm chụm nổi rõ khi đang xoay / zoom
-        if (hand.pinchCenter && style.active && (style.state === 'pinch' || style.state === 'zoom')) {
-          const px = hand.pinchCenter.x * stageW;
-          const py = hand.pinchCenter.y * stageH;
+      // 3. Dây nối kéo thả gọn nhẹ & vòng tiến trình dwell
+      if (
+        (ov.gestureKind === 'point_carry' || ov.gestureKind === 'corner_delete') &&
+        primaryAnchor &&
+        ov.activeTargetId
+      ) {
+        const activeCenter = sceneRef.current?.getActiveScreenCenter();
+        if (activeCenter) {
           ctx.beginPath();
-          ctx.arc(px, py, 10, 0, Math.PI * 2);
-          ctx.strokeStyle = style.strokeHex;
-          ctx.lineWidth = 2.2;
+          ctx.moveTo(primaryAnchor.x * stageW, primaryAnchor.y * stageH);
+          ctx.lineTo(activeCenter.x * stageW, activeCenter.y * stageH);
+          ctx.strokeStyle = cornerArmed ? COLOR_HAND_DELETE_ORANGE : COLOR_HAND_POINT_CYAN;
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash(LINE_DASH_CARRY);
           ctx.stroke();
+          ctx.setLineDash(LINE_DASH_EMPTY);
         }
       }
 
-      for (let i = 0; i < ripples.length; i += 1) {
-        const r = ripples[i];
-        if (!r) {
-          continue;
-        }
-        const t = (nowMs - r.bornMs) / RIPPLE_DURATION_MS;
-        ctx.beginPath();
-        ctx.arc(r.x * stageW, r.y * stageH, 14 + t * 38, 0, Math.PI * 2);
-        ctx.strokeStyle = r.color;
-        ctx.globalAlpha = 1 - t;
-        ctx.lineWidth = 2.6 * (1 - t * 0.5);
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-      }
-
-      if (hasTwoHandLine && leftPinch && rightPinch) {
-        const lx = leftPinch.x * stageW;
-        const ly = leftPinch.y * stageH;
-        const rx = rightPinch.x * stageW;
-        const ry = rightPinch.y * stageH;
-        const cx = (activeCenter?.x ?? 0.5) * stageW;
-        const cy = (activeCenter?.y ?? 0.5) * stageH;
-        ctx.beginPath();
-        ctx.moveTo(lx, ly);
-        ctx.quadraticCurveTo(cx, cy, rx, ry);
-        ctx.strokeStyle = 'rgba(52, 211, 153, 0.28)';
-        ctx.lineWidth = 5;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.moveTo(lx, ly);
-        ctx.quadraticCurveTo(cx, cy, rx, ry);
-        ctx.strokeStyle = COLOR_ZOOM_EMERALD;
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      } else if (hasCarryLine && primaryAnchor && activeCenter) {
-        ctx.beginPath();
-        ctx.moveTo(primaryAnchor.x * stageW, primaryAnchor.y * stageH);
-        ctx.lineTo(activeCenter.x * stageW, activeCenter.y * stageH);
-        ctx.strokeStyle = cornerArmed ? 'rgba(255, 87, 34, 0.72)' : 'rgba(56, 189, 248, 0.65)';
-        ctx.lineWidth = 1.6;
-        ctx.setLineDash(LINE_DASH_CARRY);
-        ctx.stroke();
-        ctx.setLineDash(LINE_DASH_EMPTY);
-      } else if (hasFocusLine) {
-        const focusCenter = sceneRef.current?.getScreenCenter(activeTargetId) ?? activeCenter;
-        const handAnchor = leftPinch ?? primaryAnchor;
-        if (focusCenter && handAnchor) {
-          const hx = handAnchor.x * stageW;
-          const hy = handAnchor.y * stageH;
-          const tx = focusCenter.x * stageW;
-          const ty = focusCenter.y * stageH;
-          if (Math.hypot(tx - hx, ty - hy) > 8) {
-            ctx.beginPath();
-            ctx.moveTo(hx, hy);
-            ctx.lineTo(tx, ty);
-            ctx.strokeStyle = 'rgba(168, 85, 247, 0.24)';
-            ctx.lineWidth = 1;
-            ctx.setLineDash(LINE_DASH_FOCUS);
-            ctx.stroke();
-            ctx.setLineDash(LINE_DASH_EMPTY);
-          }
-        }
-      }
-
-      // Velocity-Gated HUD: chỉ hiện tiến trình dwell / phanh khi tay giữ chậm trên mục tiêu hợp lệ.
-      if (isSlow && primaryAnchor) {
-        const ax = primaryAnchor.x * stageW;
-        const ay = primaryAnchor.y * stageH;
-
-        if (hasDwellRing) {
-          const liveDwell =
-            dwellSinceMs !== null
-              ? Math.min(1, Math.max(dwellProgress, (nowMs - dwellSinceMs) / POINT_DWELL_MS))
-              : Math.min(1, Math.max(0, dwellProgress));
-          if (liveDwell > 0.02) {
-            ctx.lineCap = 'round';
-            ctx.beginPath();
-            ctx.arc(ax, ay, 16, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
-            ctx.lineWidth = 3;
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.arc(ax, ay, 16, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * liveDwell);
-            ctx.strokeStyle = COLOR_POINT_CYAN;
-            ctx.lineWidth = 3;
-            ctx.stroke();
-          }
-        } else if (brakeActive) {
-          ctx.lineCap = 'round';
+      if (hasDwellRing && primaryAnchor) {
+        const liveDwell =
+          ov.dwellSinceMs !== null
+            ? Math.min(1, Math.max(ov.dwellProgress, (nowMs - ov.dwellSinceMs) / POINT_DWELL_MS))
+            : Math.min(1, Math.max(0, ov.dwellProgress));
+        if (liveDwell > 0.02) {
+          const ax = primaryAnchor.x * stageW;
+          const ay = primaryAnchor.y * stageH;
           ctx.beginPath();
-          ctx.arc(ax, ay, 18, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(251, 113, 133, 0.22)';
-          ctx.lineWidth = 3;
-          ctx.stroke();
-
-          ctx.beginPath();
-          ctx.arc(ax, ay, 18, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * liveBrake);
-          ctx.strokeStyle = COLOR_BRAKE_RED;
+          ctx.arc(ax, ay, 16, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * liveDwell);
+          ctx.strokeStyle = COLOR_HAND_POINT_CYAN;
           ctx.lineWidth = 3;
           ctx.stroke();
         }
@@ -1269,196 +938,65 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       const oldSupervisor = supervisor;
       supervisor = undefined;
       void oldSupervisor?.dispose();
-      mainHandle?.model.close();
-      mainHandle = undefined;
       stopCameraTracks();
-      setActiveLegend('none');
-      lastLegendRef.current = 'none';
       setBanner({ tone, icon, text });
       setArMode('off');
     };
 
-    const onCaptureTick = (now: number): void => {
+    // Cập nhật HUD & window.__JLD_PERF__ trực tiếp qua ref (≤ 2 Hz, 0 React re-render).
+    const onBeforeHook = (now: number): void => {
       if (dead) {
         return;
+      }
+      const video = videoRef.current;
+      if (video && typeof video.requestVideoFrameCallback !== 'function') {
+        if (video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          dispatchVideoFrame(video);
+        }
       }
 
       if (now - lastHudTick >= HUD_REFRESH_MS) {
         const elapsedSec = (now - lastHudTick) / 1000;
         const hz = elapsedSec > 0 ? detectCount / elapsedSec : 0;
-        const renderFps = sceneRef.current?.getMetrics().fps ?? 0;
-        const nextMetrics: HudMetrics = {
-          renderFps,
-          handHz: hz,
-          detectMs: lastDetectMs,
-          loopMs: lastLoopMs,
-          delegate: lastDelegate,
-        };
-        setMetrics((prev) => (hasHudMetricsChanged(prev, nextMetrics) ? nextMetrics : prev));
+        const m = sceneRef.current?.getMetrics();
+        const perf = perfRef.current;
+        perf.delegate = lastDelegate;
+        perf.inputWidth = lastInputWidth;
+        perf.inputHeight = lastInputHeight;
+        perf.videoWidth = video?.videoWidth ?? 0;
+        perf.videoHeight = video?.videoHeight ?? 0;
+        perf.pixelRatio = m?.pixelRatio ?? 1;
+        perf.fov = m?.fov ?? STAGE_CAMERA_CONFIG.fov;
+        perf.cameraZ = m?.cameraZ ?? STAGE_CAMERA_CONFIG.cameraZ;
+        perf.cameraY = m?.cameraY ?? STAGE_CAMERA_CONFIG.cameraY;
+        perf.cameraFar = m?.cameraFar ?? STAGE_CAMERA_CONFIG.far;
+        perf.renderFps = m?.fps ?? 0;
+        perf.overlayFps = m?.overlayFps ?? 0;
+        perf.handHz = hz;
+        perf.detectMs = lastDetectMs;
+        perf.detectP50Ms = computePercentile(detectMsWindow, P50_QUANTILE);
+        perf.detectP95Ms = computePercentile(detectMsWindow, P95_QUANTILE);
+        perf.loopMs = lastLoopMs;
+        perf.detectedHands = lastDetectedHands;
+        publishPerf();
+
+        if (hudTextRef.current) {
+          hudTextRef.current.textContent =
+            '3D: ' +
+            perf.renderFps.toFixed(0) +
+            ' FPS · Tay: ' +
+            hz.toFixed(0) +
+            ' Hz (' +
+            lastDetectMs.toFixed(1) +
+            ' ms · ' +
+            lastDelegate +
+            ') · ' +
+            String(shapeCountRef.current) +
+            ' hình';
+        }
         detectCount = 0;
         lastHudTick = now;
-      }
-
-      const video = videoRef.current;
-      const detectorReady =
-        mainHandle !== undefined || (supervisor !== undefined && supervisor.canAcceptFrame());
-      const canProcessVideo =
-        !document.hidden &&
-        !recovering &&
-        detectorReady &&
-        video !== null &&
-        !video.paused &&
-        !video.ended &&
-        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-        video.videoWidth > 0 &&
-        video.videoHeight > 0;
-
-      let hasNewVideoFrame = false;
-      if (canProcessVideo && video) {
-        if (typeof video.requestVideoFrameCallback === 'function') {
-          if (videoFrameSeq !== lastProcessedSeq) {
-            lastProcessedSeq = videoFrameSeq;
-            hasNewVideoFrame = true;
-          }
-        } else if (video.currentTime !== lastVideoTime) {
-          lastVideoTime = video.currentTime;
-          hasNewVideoFrame = true;
-        }
-      }
-
-      if (hasNewVideoFrame && video) {
-        const scaled = computeScaledSize(
-          video.videoWidth,
-          video.videoHeight,
-          WORKER_INPUT_WIDTH_PX,
-        );
-        if (mainHandle) {
-          const captureStartedAt = performance.now();
-          const surface = ensureScaleCanvas(scaled.width, scaled.height);
-          const source: HTMLCanvasElement | HTMLVideoElement = surface ? surface.canvas : video;
-          if (surface) {
-            surface.ctx.imageSmoothingQuality = 'low';
-            surface.ctx.drawImage(video, 0, 0, scaled.width, scaled.height);
-          }
-          try {
-            const safeTs = now > lastDetectTimestamp ? now : lastDetectTimestamp + 1;
-            lastDetectTimestamp = safeTs;
-            const t0 = performance.now();
-            const detection = mainHandle.model.detectForVideo(source, safeTs);
-            const ms = performance.now() - t0;
-            const loopMs = Math.max(ms, performance.now() - captureStartedAt);
-            const landmarks: readonly (readonly WorkerPoint3D[])[] = detection.landmarks.map(
-              (hand) => hand.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
-            );
-            const handednesses: readonly ('Left' | 'Right')[] = detection.landmarks.map((_, idx) => {
-              const cat = detection.handednesses[idx]?.[0]?.categoryName;
-              return cat === 'Left' ? 'Left' : 'Right';
-            });
-            processDetectedHands(
-              landmarks,
-              handednesses,
-              ms,
-              loopMs,
-              formatDelegateLabel(
-                mainHandle.delegate,
-                Boolean(mainHandle.fallbackReason) ||
-                  (delegatePref === 'AUTO' && autoCpuSessionRef.current),
-              ),
-              Math.min(now, captureStartedAt),
-            );
-            const decision = evaluateGpuSlowGuard(mainGpuGuard, {
-              delegate: mainHandle.delegate,
-              detectMs: ms,
-              handCount: landmarks.length,
-            });
-            if (decision.shouldFallbackToCpu) {
-              autoCpuSessionRef.current = true;
-              recovering = true;
-              mainHandle.model.close();
-              mainHandle = undefined;
-              clearOverlayCanvas();
-              sceneRef.current?.applyCommand({
-                kind: 'release',
-                releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
-              });
-              setBanner({
-                tone: 'loading',
-                icon: '⏳',
-                text: 'GPU luồng chính bị nghẽn · Đang chuyển sang Worker CPU (WASM SIMD)…',
-              });
-              setRuntime('worker');
-              return;
-            }
-          } catch (err: unknown) {
-            const failureAction = mainHandle
-              ? decideMainRuntimeFailure({
-                  currentDelegate: mainHandle.delegate,
-                  alreadyRecoveredToCpu: mainCpuFallbackUsed,
-                })
-              : 'shutdown-camera';
-            if (failureAction === 'fallback-to-cpu' && mainHandle) {
-              mainCpuFallbackUsed = true;
-              autoCpuSessionRef.current = true;
-              recovering = true;
-              const brokenHandle = mainHandle;
-              mainHandle = undefined;
-              try {
-                brokenHandle.model.close();
-              } catch {
-                // Bỏ qua lỗi khi đóng model GPU đã hỏng để giữ luồng camera sống.
-              }
-              clearOverlayCanvas();
-              sceneRef.current?.applyCommand({
-                kind: 'release',
-                releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
-              });
-              setBanner({
-                tone: 'loading',
-                icon: '⏳',
-                text: 'Lỗi GPU luồng chính · Đang chuyển sang Worker CPU (WASM SIMD)…',
-              });
-              setRuntime('worker');
-              return;
-            }
-            const parts = extractErrorParts(err);
-            shutdownCamera(
-              'error',
-              '⚠️',
-              'Lỗi nhận diện tay (' + parts.name + ': ' + parts.message + ') · Chuyển chuột/cảm ứng',
-            );
-            return;
-          }
-        } else if (supervisor) {
-          const captureToken = supervisor.beginFrameCapture();
-          if (captureToken !== null) {
-            const activeSupervisor = supervisor;
-            const captureStartedAt = performance.now();
-            createScaledBitmap(video, scaled.width, scaled.height)
-              .then((frame) => {
-                if (dead || activeSupervisor !== supervisor) {
-                  activeSupervisor.abortFrameCapture(captureToken);
-                  frame.close();
-                  return;
-                }
-                activeSupervisor.sendCapturedFrame(captureToken, frame, captureStartedAt);
-              })
-              .catch((err: unknown) => {
-                activeSupervisor.abortFrameCapture(captureToken);
-                if (!dead) {
-                  const parts = extractErrorParts(err);
-                  shutdownCamera(
-                    'error',
-                    '⚠️',
-                    'Lỗi khung hình (' +
-                      parts.name +
-                      ': ' +
-                      parts.message +
-                      ') · Chuyển chuột/cảm ứng',
-                  );
-                }
-              });
-          }
-        }
       }
     };
 
@@ -1474,6 +1012,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             facingMode: 'user',
             width: { ideal: CAMERA_IDEAL_WIDTH },
             height: { ideal: CAMERA_IDEAL_HEIGHT },
+            aspectRatio: { ideal: 16 / 9 },
+            frameRate: { ideal: CAMERA_IDEAL_FPS, max: CAMERA_IDEAL_FPS },
           },
           audio: false,
         });
@@ -1481,6 +1021,22 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           stream.getTracks().forEach((track) => track.stop());
           return;
         }
+
+        // Đặt zoom về mức rộng nhất nếu driver webcam hỗ trợ.
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+          try {
+            const caps = videoTrack.getCapabilities() as ZoomCapabilities;
+            const minZoom = caps.zoom?.min;
+            if (minZoom !== undefined && Number.isFinite(minZoom)) {
+              const advancedZoom: ZoomConstraintSet = { zoom: minZoom };
+              await videoTrack.applyConstraints({ advanced: [advancedZoom] });
+            }
+          } catch (zoomErr: unknown) {
+            void zoomErr;
+          }
+        }
+
         streamRef.current = stream;
         const video = videoRef.current;
         if (!video) {
@@ -1495,120 +1051,75 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         return;
       }
 
-      const activateLoop = (delegate: string, customBannerText?: string): void => {
-        if (dead) {
-          return;
-        }
-        recovering = false;
-        lastDelegate = delegate;
-        setMetrics((prev) => {
-          const next: HudMetrics = { ...prev, delegate };
-          return hasHudMetricsChanged(prev, next) ? next : prev;
-        });
-        const rtLabel = runtime === 'main' ? 'Siêu nhạy' : 'Worker 144 FPS';
-        setBanner({
-          tone: 'active',
-          icon: '●',
-          text:
-            customBannerText ??
-            rtLabel +
-              ' (' +
-              delegate +
-              ') · 🔵 1 ngón: Giữ 0,6s chọn & dời · 🟣 1 tay chụm: Xoay 360° · 🟢 2 tay chụm: Zoom · 🔴 5 ngón: Phanh',
-        });
-        lastHudTick = performance.now();
-        if (vfcId === null) {
-          scheduleVfc();
-        }
-        sceneRef.current?.setFrameHook(onCaptureTick, drawHoloOverlay);
-      };
-
-      const initialAutoFallback = delegatePref !== 'CPU' && autoCpuSessionRef.current;
-      const initialPref: DelegatePreference = initialAutoFallback ? 'CPU' : delegatePref;
-
-      if (runtime === 'main') {
-        const created = await createLandmarker({
-          origin: location.origin,
-          isModule: false,
-          numHands: 2,
-          delegatePreference: initialPref,
-        });
-        if (dead) {
-          created.model.close();
-          return;
-        }
-        mainHandle = created;
-        mainCpuFallbackUsed = initialAutoFallback || created.delegate === 'CPU';
-        activateLoop(
-          formatDelegateLabel(
-            created.delegate,
-            Boolean(created.fallbackReason) || initialAutoFallback,
-          ),
-        );
-      } else {
-        const nextSupervisor = createWorkerSupervisor({
-          origin: location.origin,
-          numHands: 2,
-          initialPreference: initialPref,
-          initialAutoFallback,
-          spawnWorker: () =>
-            new Worker(new URL('../features/hand-input/worker.ts', import.meta.url), {
-              type: 'module',
-            }),
-          onRecovering: () => {
-            if (dead) {
-              return;
-            }
-            recovering = true;
-            autoCpuSessionRef.current = true;
-            clearOverlayCanvas();
-            sceneRef.current?.applyCommand({
-              kind: 'release',
-              releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
-            });
-            lastLegendRef.current = 'none';
-            setActiveLegend('none');
-            setBanner({
-              tone: 'loading',
-              icon: '⏳',
-              text: 'Đang tối ưu sang CPU (WASM SIMD)…',
-            });
-          },
-          onReady: (info) => {
-            const label = formatDelegateLabel(info.delegate, info.autoFallback);
-            activateLoop(
-              label,
-              info.isCpuRespawn
-                ? 'Đã tự động chuyển sang ' + label + ' (WASM SIMD) để tránh nghẽn GPU'
-                : undefined,
-            );
-          },
-          onResult: (data) => {
-            const loopMs = Math.max(data.detectMs, performance.now() - data.capturedAtMs);
-            processDetectedHands(
-              data.landmarks,
-              data.handednesses,
-              data.detectMs,
-              loopMs,
-              formatDelegateLabel(data.delegate, data.effectiveAutoFallback),
-              data.capturedAtMs,
-            );
-          },
-          onFatal: (err) => {
-            shutdownCamera(
-              'error',
-              '⚠️',
-              'Lỗi Web Worker (' +
-                err.errorName +
-                ': ' +
-                err.errorMessage +
-                ') · Chuyển chuột/cảm ứng',
-            );
-          },
-        });
-        supervisor = nextSupervisor;
-        nextSupervisor.start();
-      }
+      const nextSupervisor = createWorkerSupervisor({
+        origin: location.origin,
+        numHands,
+        initialPreference: delegatePref,
+        spawnWorker: () =>
+          new Worker(new URL('../features/hand-input/worker.ts', import.meta.url), {
+            type: 'module',
+          }),
+        onRecovering: () => {
+          if (dead) {
+            return;
+          }
+          recovering = true;
+          clearOverlayCanvas();
+          sceneRef.current?.applyCommand({ kind: 'release' });
+          setBanner({
+            tone: 'loading',
+            icon: '⏳',
+            text: 'Lỗi WebGL/GPU · Đang chuyển dự phòng sang CPU (WASM)…',
+          });
+        },
+        onReady: (info) => {
+          if (dead) {
+            return;
+          }
+          recovering = false;
+          lastDelegate = formatDelegateLabel(info.delegate, info.autoFallback);
+          perfRef.current.delegate = lastDelegate;
+          publishPerf();
+          setBanner({
+            tone: 'active',
+            icon: '●',
+            text: info.isCpuRespawn
+              ? 'Đang chạy dự phòng ' + lastDelegate + ' do lỗi GPU'
+              : 'Worker ' +
+                lastDelegate +
+                ' (' +
+                String(numHands) +
+                ' tay · 256×144) · 🔵 Giữ 0,6s kéo 1:1 · 🟠 Gạt 2 góc dưới xóa',
+          });
+          lastHudTick = performance.now();
+          if (vfcId === null) {
+            scheduleVfc();
+          }
+          sceneRef.current?.setFrameHook(onBeforeHook, drawHoloOverlay);
+        },
+        onResult: (data) => {
+          const loopMs = Math.max(data.detectMs, performance.now() - data.capturedAtMs);
+          processDetectedHands(
+            data.landmarks,
+            data.handednesses,
+            data.detectMs,
+            loopMs,
+            formatDelegateLabel(data.delegate, data.effectiveAutoFallback),
+            data.inputWidth,
+            data.inputHeight,
+            data.capturedAtMs,
+          );
+        },
+        onFatal: (err) => {
+          shutdownCamera(
+            'error',
+            '⚠️',
+            'Lỗi Web Worker (' + err.errorName + ': ' + err.errorMessage + ') · Chuyển chuột/cảm ứng',
+          );
+        },
+      });
+      supervisor = nextSupervisor;
+      nextSupervisor.start();
     };
 
     start().catch((err: unknown) => {
@@ -1639,27 +1150,30 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
       hudResizeObserver.disconnect();
       sceneRef.current?.setFrameHook(null);
       sceneRef.current?.setRotationSession(null);
-      sceneRef.current?.applyCommand({
-        kind: 'release',
-        releaseSpeed: RUNTIME_SWITCH_RELEASE_SPEED_RAD_S,
-      });
+      sceneRef.current?.applyCommand({ kind: 'release' });
       clearOverlayCanvas();
       cancelVfc();
       const oldSupervisor = supervisor;
       supervisor = undefined;
       void oldSupervisor?.dispose();
-      mainHandle?.model.close();
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [cameraActive, clearOverlayCanvas, delegatePref, dispatchCommand, runtime, stopCameraTracks]);
+  }, [
+    applyLegendHighlightDom,
+    cameraActive,
+    clearOverlayCanvas,
+    delegatePref,
+    dispatchCommand,
+    numHands,
+    publishPerf,
+    stopCameraTracks,
+  ]);
 
   const handleSelectArMode = (nextMode: ArVisualMode): void => {
     if (nextMode === 'off') {
       sceneRef.current?.setFrameHook(null);
       stopCameraTracks();
-      setActiveLegend('none');
-      lastLegendRef.current = 'none';
       setBanner({
         tone: 'idle',
         icon: '⏸',
@@ -1671,8 +1185,8 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         icon: '●',
         text:
           nextMode === 'cutout'
-            ? '✨ AR Tách nền · Khung tay 2D vàng mặc định & đổi màu theo cử chỉ · Gạt 2 góc dưới để xóa'
-            : '📷 AR Camera · Khung tay 2D sắc nét bám tay thật trên nền camera · Gạt 2 góc dưới để xóa',
+            ? '✨ AR Tách nền · Tay 2D 1-pass vàng mặc định · Gạt 2 góc dưới để xóa'
+            : '📷 AR Camera 16:9 góc rộng · Tay 2D 1-pass bám sát tay thật · Gạt 2 góc dưới để xóa',
       });
     }
     setArMode(nextMode);
@@ -1696,24 +1210,16 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
         <div
           ref={viewportHostRef}
           className="three-host"
-          aria-label="Không gian 3D đa vật thể (click chọn, kéo xoay, chuột phải hoặc Shift+kéo di chuyển, cuộn zoom)"
+          aria-label="Không gian 3D đa vật thể (click chọn, kéo xoay, Shift+kéo di chuyển, cuộn zoom)"
         />
         <canvas ref={hudCanvasRef} className="hand-hud-canvas" aria-hidden="true" />
 
-        {/* Thanh nổi phía trên: Thông số + 3 chế độ AR + Siêu nhạy/Worker + Toàn màn hình */}
         <div className="floating-top-bar">
           <div className="stage-hud-chip" aria-label="Thông số hiệu năng">
-            <span>3D: {metrics.renderFps.toFixed(0)} FPS</span>
-            {cameraActive ? (
-              <span>
-                · Tay: {metrics.handHz.toFixed(0)} Hz ({metrics.detectMs.toFixed(1)} ms ·{' '}
-                {metrics.delegate})
-              </span>
-            ) : null}
-            <span>· {sceneSnapshot.shapes.length} hình</span>
+            <span ref={hudTextRef}>3D: 0 FPS · {sceneSnapshot.shapes.length} hình</span>
           </div>
 
-          <div className="floating-actions" role="group" aria-label="Chế độ AR và tốc độ xử lý">
+          <div className="floating-actions" role="group" aria-label="Chế độ AR">
             <button
               type="button"
               className="btn-glass"
@@ -1744,40 +1250,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
             <button
               type="button"
               className="btn-glass"
-              aria-pressed={runtime === 'main'}
-              onClick={() => setRuntime((prev) => (prev === 'main' ? 'worker' : 'main'))}
-            >
-              <span aria-hidden="true">{runtime === 'main' ? '⚡ ' : '⚙ '}</span>
-              {runtime === 'main' ? 'Siêu nhạy' : 'Worker 144'}
-            </button>
-            <button
-              type="button"
-              className="btn-glass"
-              aria-pressed={interactionMode === 'focus'}
-              onClick={() =>
-                setInteractionMode((prev) => (prev === 'direct' ? 'focus' : 'direct'))
-              }
-              title={
-                interactionMode === 'direct'
-                  ? 'Chạm trực tiếp: Tay ở nền trống không xoay nhầm hình cũ'
-                  : 'Xoay rảnh tay: Đặt tay ở nền trống và chụm để xoay khối tâm điểm'
-              }
-            >
-              <span aria-hidden="true">{interactionMode === 'direct' ? '👆 ' : '🎯 '}</span>
-              {interactionMode === 'direct' ? 'Chạm trực tiếp' : 'Xoay rảnh tay'}
-            </button>
-            <button
-              type="button"
-              className="btn-glass"
-              aria-pressed={soundOn}
-              onClick={() => setSoundOn((prev) => !prev)}
-            >
-              <span aria-hidden="true">{soundOn ? '🔊 ' : '🔇 '}</span>
-              {soundOn ? 'Tiếng' : 'Im'}
-            </button>
-            <button
-              type="button"
-              className="btn-glass"
               aria-pressed={vertexLabelsOn}
               onClick={() => setVertexLabelsOn((prev) => !prev)}
             >
@@ -1800,20 +1272,11 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
               onClick={() => setDrawerOpen((prev) => !prev)}
             >
               <span aria-hidden="true">☰ </span>
-              Khóa & Hình
+              Cài đặt & Hình
             </button>
           </div>
         </div>
 
-        {/* Nhãn góc nhìn chuẩn SGK vừa hút (±6°, tự ẩn sau ~1,2s) */}
-        {snapBadge !== null ? (
-          <div className="view-snap-pill" role="status" aria-live="polite">
-            <span aria-hidden="true">🧲 </span>
-            <span>{snapBadge}</span>
-          </div>
-        ) : null}
-
-        {/* Thanh Undo nhỏ trong 4 giây khi vừa gạt xóa hình (né thanh đáy & không chắn chuột) */}
         {undoSnapshot !== null ? (
           <div className="undo-delete-wrap" role="status" aria-live="polite">
             <div className="undo-delete-toast">
@@ -1828,7 +1291,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
                   }
                   sceneRef.current?.restoreShape(undoSnapshot);
                   setUndoSnapshot(null);
-                  playTactileSound('grab');
                 }}
               >
                 <span aria-hidden="true">↶ </span>
@@ -1838,35 +1300,28 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           </div>
         ) : null}
 
-        {/* Thanh màu cử chỉ trực tiếp: sáng đèn đúng màu cử chỉ đang hoạt động */}
         <div
           className="color-legend-bar"
           role="status"
           aria-live="polite"
           aria-label="Bản đồ màu cử chỉ"
         >
-          {COLOR_LEGEND.map((item) => {
-            const isActive = activeLegend === item.key;
-            return (
-              <span
-                key={item.key}
-                className={isActive ? 'legend-pill legend-pill-active' : 'legend-pill'}
-                style={
-                  isActive
-                    ? { borderColor: item.dot, boxShadow: '0 0 0 1px ' + item.dot }
-                    : undefined
-                }
-              >
-                <span className="legend-dot" style={{ background: item.dot }} aria-hidden="true" />
-                <span>
-                  {item.icon} {item.label}
-                </span>
+          {COLOR_LEGEND.map((item) => (
+            <span
+              key={item.key}
+              ref={(el) => {
+                legendItemRefs.current[item.key] = el;
+              }}
+              className="legend-pill"
+            >
+              <span className="legend-dot" style={{ background: item.dot }} aria-hidden="true" />
+              <span>
+                {item.icon} {item.label}
               </span>
-            );
-          })}
+            </span>
+          ))}
         </div>
 
-        {/* Thanh nổi phía dưới: Thêm hình nhanh + Phanh / Zoom / Xóa / Reset */}
         <div
           className="floating-bottom-dock"
           role="group"
@@ -1883,14 +1338,6 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
               {btn.label}
             </button>
           ))}
-          <button
-            type="button"
-            className="btn-glass"
-            onClick={() => dispatchCommand({ kind: 'brake' })}
-          >
-            <span aria-hidden="true">🛑 </span>
-            Phanh
-          </button>
           <button
             type="button"
             className="btn-glass"
@@ -1924,23 +1371,51 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
           </button>
         </div>
 
-        {/* Ngăn kéo phải: Khóa riêng 1 thao tác (0% nhầm) + Danh sách hình */}
         {drawerOpen ? (
-          <aside className="floating-drawer" aria-label="Khóa cử chỉ và danh sách hình">
+          <aside className="floating-drawer" aria-label="Cài đặt nhận tay và danh sách hình">
             <div className="drawer-header">
-              <strong>Khóa 1 thao tác (tùy chọn)</strong>
+              <strong>Cài đặt hiệu năng</strong>
               <button type="button" className="btn-glass" onClick={() => setDrawerOpen(false)}>
                 ✕ Đóng
               </button>
             </div>
-            <div className="shape-chips" role="group" aria-label="Khóa chế độ tay">
-              {LOCK_OPTIONS.map((opt) => (
+            <strong>Số tay nhận diện</strong>
+            <div className="shape-chips" role="group" aria-label="Chọn số tay">
+              <button
+                type="button"
+                className="shape-chip-btn"
+                aria-pressed={numHands === 1}
+                onClick={() => setNumHands(1)}
+              >
+                ✋ 1 tay (Mặc định)
+              </button>
+              <button
+                type="button"
+                className="shape-chip-btn"
+                aria-pressed={numHands === 2}
+                onClick={() => setNumHands(2)}
+              >
+                🙌 2 tay (Zoom)
+              </button>
+            </div>
+            <button
+              type="button"
+              className="shape-chip-btn"
+              aria-pressed={enableRotate}
+              onClick={() => setEnableRotate((prev) => !prev)}
+            >
+              {enableRotate ? '✓ ' : ''}Xoay 1 tay (Chụm)
+            </button>
+            <hr className="drawer-divider" />
+            <strong>Bộ xử lý nhận tay (Delegate)</strong>
+            <div className="shape-chips" role="group" aria-label="Chọn bộ xử lý nhận tay">
+              {DELEGATE_OPTIONS.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
                   className="shape-chip-btn"
-                  aria-pressed={actionLock === opt.id}
-                  onClick={() => setActionLock(opt.id)}
+                  aria-pressed={delegatePref === opt.id}
+                  onClick={() => setDelegatePref(opt.id)}
                 >
                   {opt.label}
                 </button>
@@ -1963,29 +1438,9 @@ function HoloStage({ dark }: { readonly dark: boolean }) {
               ))}
             </div>
             <hr className="drawer-divider" />
-            <strong>Bộ xử lý nhận tay (Delegate)</strong>
-            <div className="shape-chips" role="group" aria-label="Chọn bộ xử lý nhận tay">
-              {DELEGATE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  className="shape-chip-btn"
-                  aria-pressed={delegatePref === opt.id}
-                  onClick={() => {
-                    if (opt.id !== 'CPU') {
-                      autoCpuSessionRef.current = false;
-                    }
-                    setDelegatePref(opt.id);
-                  }}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            <hr className="drawer-divider" />
             <p className="privacy-note">
-              🔒 Video xử lý 100% cục bộ trên máy. Mặc định ⚙ Worker 144 giữ 3D mượt; cần phản
-              hồi tay tức thì hơn có thể bấm ⚡ Siêu nhạy. Chuột luôn dùng song song bình thường.
+              🔒 Video xử lý 100% cục bộ trên máy. Mặc định 1 tay · GPU · 256×144 và camera 16:9 góc
+              rộng (FOV 58°, z = 9).
             </p>
           </aside>
         ) : null}

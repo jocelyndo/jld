@@ -1,14 +1,8 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
-import {
-  LEAD_TIME_GAIN,
-  type ActionLock,
-  type HoloGestureKind,
-  type PoseKind,
-} from '@jld/gesture-engine';
+import type { HoloGestureKind, PoseKind } from '@jld/gesture-engine';
 
-export type TipAccentKind = 'none' | 'point' | 'pinch' | 'zoom' | 'brake';
-export type LegendColorKey = 'point' | 'pinch' | 'zoom' | 'brake' | 'delete' | 'none';
-export type Hand2DStateKey = 'idle' | 'point' | 'pinch' | 'zoom' | 'brake' | 'delete';
+export type LegendColorKey = 'point' | 'pinch' | 'zoom' | 'delete' | 'none';
+export type Hand2DStateKey = 'idle' | 'point' | 'pinch' | 'zoom' | 'delete';
 export type HandOverlayTheme = 'dark' | 'light';
 
 export interface Hand2DColorInput {
@@ -16,9 +10,8 @@ export interface Hand2DColorInput {
   readonly gestureKind: HoloGestureKind;
   readonly isPrimaryHand: boolean;
   readonly isTwoHandZoom: boolean;
-  readonly actionLock: ActionLock;
+  readonly enableRotate?: boolean;
   readonly lockout?: boolean;
-  readonly brakeActive?: boolean;
   readonly cornerDeleteArmed?: boolean;
   readonly theme?: HandOverlayTheme;
 }
@@ -27,10 +20,14 @@ export interface Hand2DVisualStyle {
   readonly state: Hand2DStateKey;
   readonly active: boolean;
   readonly strokeHex: string;
-  readonly casingRgba: string;
-  readonly glowRgba: string;
-  readonly palmFillRgba: string;
   readonly jointFillHex: string;
+}
+
+export interface ContainRect {
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly drawWidth: number;
+  readonly drawHeight: number;
 }
 
 export interface SlotPalmSnapshot {
@@ -47,139 +44,94 @@ export interface HandPalmInput {
 
 export const SLOT_MATCH_MAX_DIST = 0.25;
 
-// Bảng màu trạng thái tay 2D tường minh:
+// Bảng màu tay 2D tường minh:
 // - Mặc định (Idle / hover chưa kích hoạt cử chỉ): Vàng sáng #FACC15
-// - Khi sử dụng cử chỉ: tự chuyển đúng màu của từng cử chỉ
+// - Khi sử dụng cử chỉ: đổi màu đúng trạng thái
 export const COLOR_HAND_IDLE_YELLOW = '#FACC15';
 export const COLOR_HAND_POINT_CYAN = '#38BDF8';
 export const COLOR_HAND_PINCH_PURPLE = '#A855F7';
 export const COLOR_HAND_ZOOM_EMERALD = '#34D399';
-export const COLOR_HAND_BRAKE_RED = '#FB7185';
 export const COLOR_HAND_DELETE_ORANGE = '#FF5722';
 
-// Ngưỡng tự giảm/tắt ngoại suy Kinematic Lead khi khoảng cách 2 frame nhận tay thực > 60 ms.
-export const LEAD_GAP_ATTENUATE_START_MS = 60;
-export const LEAD_GAP_HARD_OFF_MS = 90;
-
-const CASING_DARK = 'rgba(10, 15, 28, 0.84)';
-const CASING_LIGHT = 'rgba(15, 23, 42, 0.88)';
-
 const STATE_COLOR_SPEC: Readonly<
-  Record<
-    Hand2DStateKey,
-    {
-      readonly strokeHex: string;
-      readonly glowRgba: string;
-      readonly palmFillRgba: string;
-      readonly jointFillHex: string;
-    }
-  >
+  Record<Hand2DStateKey, { readonly strokeHex: string; readonly jointFillHex: string }>
 > = {
-  idle: {
-    strokeHex: COLOR_HAND_IDLE_YELLOW,
-    glowRgba: 'rgba(250, 204, 21, 0.28)',
-    palmFillRgba: 'rgba(250, 204, 21, 0.12)',
-    jointFillHex: '#FEF08A',
-  },
-  point: {
-    strokeHex: COLOR_HAND_POINT_CYAN,
-    glowRgba: 'rgba(56, 189, 248, 0.28)',
-    palmFillRgba: 'rgba(56, 189, 248, 0.13)',
-    jointFillHex: '#FFFFFF',
-  },
-  pinch: {
-    strokeHex: COLOR_HAND_PINCH_PURPLE,
-    glowRgba: 'rgba(168, 85, 247, 0.3)',
-    palmFillRgba: 'rgba(168, 85, 247, 0.13)',
-    jointFillHex: '#FFFFFF',
-  },
-  zoom: {
-    strokeHex: COLOR_HAND_ZOOM_EMERALD,
-    glowRgba: 'rgba(52, 211, 153, 0.28)',
-    palmFillRgba: 'rgba(52, 211, 153, 0.13)',
-    jointFillHex: '#FFFFFF',
-  },
-  brake: {
-    strokeHex: COLOR_HAND_BRAKE_RED,
-    glowRgba: 'rgba(251, 113, 133, 0.3)',
-    palmFillRgba: 'rgba(251, 113, 133, 0.14)',
-    jointFillHex: '#FFFFFF',
-  },
-  delete: {
-    strokeHex: COLOR_HAND_DELETE_ORANGE,
-    glowRgba: 'rgba(255, 87, 34, 0.34)',
-    palmFillRgba: 'rgba(255, 87, 34, 0.16)',
-    jointFillHex: '#FFEDD5',
-  },
+  idle: { strokeHex: COLOR_HAND_IDLE_YELLOW, jointFillHex: '#FEF08A' },
+  point: { strokeHex: COLOR_HAND_POINT_CYAN, jointFillHex: '#FFFFFF' },
+  pinch: { strokeHex: COLOR_HAND_PINCH_PURPLE, jointFillHex: '#FFFFFF' },
+  zoom: { strokeHex: COLOR_HAND_ZOOM_EMERALD, jointFillHex: '#FFFFFF' },
+  delete: { strokeHex: COLOR_HAND_DELETE_ORANGE, jointFillHex: '#FFEDD5' },
 };
 
-function buildHand2DStyle(state: Hand2DStateKey, theme: HandOverlayTheme): Hand2DVisualStyle {
+function buildHand2DStyle(state: Hand2DStateKey): Hand2DVisualStyle {
   const spec = STATE_COLOR_SPEC[state];
   return {
     state,
     active: state !== 'idle',
     strokeHex: spec.strokeHex,
-    casingRgba: theme === 'light' ? CASING_LIGHT : CASING_DARK,
-    glowRgba: spec.glowRgba,
-    palmFillRgba: spec.palmFillRgba,
     jointFillHex: spec.jointFillHex,
   };
 }
 
+/** Tính khung hiển thị object-fit: contain giữ trọn 100% cảm biến webcam (không crop mép/góc). */
+export function computeContainRect(
+  videoWidth: number,
+  videoHeight: number,
+  stageWidth: number,
+  stageHeight: number,
+): ContainRect {
+  if (videoWidth <= 0 || videoHeight <= 0 || stageWidth <= 0 || stageHeight <= 0) {
+    return { offsetX: 0, offsetY: 0, drawWidth: stageWidth, drawHeight: stageHeight };
+  }
+  const scale = Math.min(stageWidth / videoWidth, stageHeight / videoHeight);
+  const drawWidth = videoWidth * scale;
+  const drawHeight = videoHeight * scale;
+  return {
+    offsetX: (stageWidth - drawWidth) * 0.5,
+    offsetY: (stageHeight - drawHeight) * 0.5,
+    drawWidth,
+    drawHeight,
+  };
+}
+
 /**
- * Bảng màu trạng thái khung xương tay 2D:
- * - Idle / hover chưa kích hoạt cử chỉ / tay phụ nghỉ / pinch lockout → Vàng sáng (#FACC15)
- * - Active → Đúng màu từng cử chỉ (zoom 2 tay, ném xóa góc, chụm xoay, kéo/chọn giữ, phanh 5 ngón)
+ * Bảng màu trạng thái khung xương tay 2D (1-pass siêu nhẹ):
+ * - Idle / hover chưa kích hoạt / tay phụ nghỉ / lockout → Vàng sáng (#FACC15)
+ * - Active → Đúng màu cử chỉ (zoom 2 tay, gạt góc xóa, chụm xoay, kéo/chọn)
  */
 export function resolveHand2DStyle(input: Hand2DColorInput): Hand2DVisualStyle {
-  const theme: HandOverlayTheme = input.theme ?? 'dark';
+  const allowRotate = input.enableRotate !== false;
 
   if (input.isTwoHandZoom || input.gestureKind === 'two_hand_zoom') {
-    return buildHand2DStyle('zoom', theme);
+    return buildHand2DStyle('zoom');
   }
-
   if (!input.isPrimaryHand) {
-    return buildHand2DStyle('idle', theme);
+    return buildHand2DStyle('idle');
   }
-
   if (
     input.gestureKind === 'corner_delete' ||
     (input.gestureKind === 'point_carry' && Boolean(input.cornerDeleteArmed))
   ) {
-    return buildHand2DStyle('delete', theme);
+    return buildHand2DStyle('delete');
   }
-
   if (
     input.gestureKind === 'pinch_rotate' ||
-    (input.pose === 'pinch' &&
-      !input.lockout &&
-      (input.actionLock === 'auto' || input.actionLock === 'rotate'))
+    (input.pose === 'pinch' && !input.lockout && allowRotate)
   ) {
-    return buildHand2DStyle('pinch', theme);
+    return buildHand2DStyle('pinch');
   }
-
-  if (
-    input.gestureKind === 'dwell' ||
-    input.gestureKind === 'point_carry' ||
-    input.gestureKind === 'flick'
-  ) {
-    return buildHand2DStyle('point', theme);
+  if (input.gestureKind === 'dwell' || input.gestureKind === 'point_carry') {
+    return buildHand2DStyle('point');
   }
-
-  if (input.gestureKind === 'brake' || Boolean(input.brakeActive)) {
-    return buildHand2DStyle('brake', theme);
-  }
-
-  return buildHand2DStyle('idle', theme);
+  return buildHand2DStyle('idle');
 }
 
 /** Ánh xạ trạng thái cử chỉ sang khóa thanh chú thích màu dưới màn hình. */
 export function resolveLegendKey(
   gestureKind: HoloGestureKind,
   primaryPose: PoseKind,
-  actionLock: ActionLock,
+  enableRotate = true,
   lockout = false,
-  brakeActive = false,
 ): LegendColorKey {
   if (gestureKind === 'corner_delete') {
     return 'delete';
@@ -190,45 +142,13 @@ export function resolveLegendKey(
   if (gestureKind === 'pinch_rotate') {
     return 'pinch';
   }
-  if (gestureKind === 'dwell' || gestureKind === 'point_carry' || gestureKind === 'flick') {
+  if (gestureKind === 'dwell' || gestureKind === 'point_carry') {
     return 'point';
   }
-  if (gestureKind === 'brake' || brakeActive) {
-    return 'brake';
-  }
-  if (primaryPose === 'pinch' && !lockout) {
-    return actionLock === 'auto' || actionLock === 'rotate' ? 'pinch' : 'none';
+  if (primaryPose === 'pinch' && !lockout && enableRotate) {
+    return 'pinch';
   }
   return 'none';
-}
-
-/**
- * Tự giảm dần và tắt ngoại suy lead khi khoảng cách giữa 2 frame nhận tay thực > 60 ms
- * (hoặc tuổi mẫu vượt 60 ms) để khung tay 2D luôn bám sát tay thật, không bị vọt lố.
- */
-export function computeAdaptiveLeadTimeGain(
-  interFrameGapMs: number,
-  sampleAgeMs: number,
-  baseTimeGain = LEAD_TIME_GAIN,
-): number {
-  if (!Number.isFinite(baseTimeGain) || baseTimeGain <= 0) {
-    return 0;
-  }
-  const safeGap =
-    Number.isFinite(interFrameGapMs) && interFrameGapMs > 0 ? interFrameGapMs : 0;
-  const safeAge = Number.isFinite(sampleAgeMs) && sampleAgeMs > 0 ? sampleAgeMs : 0;
-  const worstSpanMs = Math.max(safeGap, safeAge);
-
-  if (worstSpanMs <= LEAD_GAP_ATTENUATE_START_MS) {
-    return baseTimeGain;
-  }
-  if (worstSpanMs >= LEAD_GAP_HARD_OFF_MS) {
-    return 0;
-  }
-  const t =
-    (worstSpanMs - LEAD_GAP_ATTENUATE_START_MS) /
-    (LEAD_GAP_HARD_OFF_MS - LEAD_GAP_ATTENUATE_START_MS);
-  return baseTimeGain * (1 - t);
 }
 
 function isotropicPalmDist(

@@ -2,51 +2,35 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import {
   computeScaledSize,
-  createGpuSlowGuardState,
-  decideMainRuntimeFailure,
-  evaluateGpuSlowGuard,
+  DEFAULT_DELEGATE_PREFERENCE,
+  DEFAULT_NUM_HANDS,
   formatDelegateLabel,
-  GPU_SLOW_CONSECUTIVE_LIMIT,
-  GPU_SLOW_THRESHOLD_MS,
-  hasHudMetricsChanged,
-  INPUT_SIZE_BALANCED_PX,
   INPUT_SIZE_COMPACT_PX,
   INPUT_SIZE_FAST_PX,
-  resetGpuSlowGuardState,
   WORKER_DISPOSE_TIMEOUT_MS,
   WORKER_INPUT_HEIGHT_PX,
+  WORKER_INPUT_MAX_SIDE_PX,
   WORKER_INPUT_WIDTH_PX,
   type DelegatePreference,
-  type GpuSlowGuardState,
   type InputSizeOption,
   type LandmarkerDelegate,
-  type MainRuntimeFailureAction,
-  type MainRuntimeFailureInput,
   type ScaledDimensions,
 } from './delegate-guard';
 
 export {
   computeScaledSize,
-  createGpuSlowGuardState,
-  decideMainRuntimeFailure,
-  evaluateGpuSlowGuard,
+  DEFAULT_DELEGATE_PREFERENCE,
+  DEFAULT_NUM_HANDS,
   formatDelegateLabel,
-  GPU_SLOW_CONSECUTIVE_LIMIT,
-  GPU_SLOW_THRESHOLD_MS,
-  hasHudMetricsChanged,
-  INPUT_SIZE_BALANCED_PX,
   INPUT_SIZE_COMPACT_PX,
   INPUT_SIZE_FAST_PX,
-  resetGpuSlowGuardState,
   WORKER_DISPOSE_TIMEOUT_MS,
   WORKER_INPUT_HEIGHT_PX,
+  WORKER_INPUT_MAX_SIDE_PX,
   WORKER_INPUT_WIDTH_PX,
   type DelegatePreference,
-  type GpuSlowGuardState,
   type InputSizeOption,
   type LandmarkerDelegate,
-  type MainRuntimeFailureAction,
-  type MainRuntimeFailureInput,
   type ScaledDimensions,
 };
 
@@ -189,7 +173,8 @@ export function disposeAndTerminateWorker(
       worker.terminate();
       resolve();
     };
-    const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : WORKER_DISPOSE_TIMEOUT_MS;
+    const safeTimeout =
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : WORKER_DISPOSE_TIMEOUT_MS;
     const timer = globalThis.setTimeout(finish, safeTimeout);
     worker.onmessage = (event: MessageEvent<unknown>) => {
       if (
@@ -218,7 +203,9 @@ export async function createLandmarker(
 ): Promise<LandmarkerHandle> {
   if (options.isModule) {
     if (moduleCreateAttempted) {
-      throw new Error('Bất biến P0-1: Mỗi ES Module Worker chỉ được gọi createLandmarker tối đa 1 lần');
+      throw new Error(
+        'Bất biến P0-1: Mỗi ES Module Worker chỉ được gọi createLandmarker tối đa 1 lần',
+      );
     }
     moduleCreateAttempted = true;
   }
@@ -240,9 +227,7 @@ export async function createLandmarker(
   }
 
   let fallbackReason: string | undefined;
-  const shouldTryGpu = options.delegatePreference === 'GPU' || checkWebGL2();
-
-  if (shouldTryGpu) {
+  if (checkWebGL2()) {
     try {
       const gpuModel = await createModel(files, {
         baseOptions: { modelAssetPath, delegate: 'GPU' },
@@ -258,6 +243,9 @@ export async function createLandmarker(
     }
   } else {
     fallbackReason = 'WebGL2 không khả dụng trong ngữ cảnh hiện tại';
+    if (options.isModule) {
+      throw new CpuFallbackRequiredError(fallbackReason);
+    }
   }
 
   const cpuModel = await createModel(files, {

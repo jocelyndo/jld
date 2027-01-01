@@ -1,59 +1,70 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createHand3DRenderer } from '../../apps/web/src/features/viewport-3d/hand-renderer';
-import { DELETE_ANIM_DURATION_MS } from '../../apps/web/src/features/viewport-3d/index';
+import { createHand2DTracker } from '../../apps/web/src/features/viewport-3d/hand-renderer';
+import {
+  AR_3D_MAX_FPS,
+  DELETE_ANIM_DURATION_MS,
+  STAGE_CAMERA_CONFIG,
+} from '../../apps/web/src/features/viewport-3d/index';
 import {
   createSphereWireframeGeometry,
-  Scene,
   SphereGeometry,
 } from '../../apps/web/src/features/viewport-3d/wire-geometry';
 import { makeHandLandmarks } from '../gesture/fixtures';
 
-describe('Khóa hồi quy giải phóng GPU (P1-2), bỏ lưới tay 3D & cấm window.blur (P0-4)', () => {
+describe('Khóa hồi quy Wide Camera, đồ họa 3D siêu nhẹ, giải phóng GPU & cấm window.blur', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('P1-2 & Bất biến 2: handRenderer không gắn lưới tay 3D vào scene và xuất 1 nguồn tọa độ lọc chung cho tay 2D & HUD', () => {
-    const scene = new Scene();
+  it('STAGE_CAMERA_CONFIG mở rộng FOV 55°-60°, kéo xa cameraZ >= 8.5, far >= 90 và trần 60 FPS khi AR bật', () => {
+    expect(STAGE_CAMERA_CONFIG.fov).toBe(58);
+    expect(STAGE_CAMERA_CONFIG.cameraZ).toBe(9.0);
+    expect(STAGE_CAMERA_CONFIG.far).toBe(100);
+    expect(STAGE_CAMERA_CONFIG.floorY).toBeLessThan(-3);
+    expect(AR_3D_MAX_FPS).toBe(60);
+  });
 
-    const handRenderer = createHand3DRenderer(scene, 'dark');
-    expect(scene.children.length).toBe(0);
+  it('viewport-3d/index.ts dùng MeshBasicMaterial, tắt antialias/shadowMap, không có đèn động & ép pixelRatio = 1 khi AR bật', () => {
+    const src = readFileSync(
+      new URL('../../apps/web/src/features/viewport-3d/index.ts', import.meta.url),
+      'utf8',
+    );
+    expect(src).toContain('MeshBasicMaterial');
+    expect(src).not.toContain('MeshPhongMaterial');
+    expect(src).not.toContain('DirectionalLight');
+    expect(src).not.toContain('AmbientLight');
+    expect(src).toMatch(/antialias:\s*false/);
+    expect(src).toMatch(/shadowMap\.enabled\s*=\s*false/);
+    expect(src).toContain('arActive ? 1');
+  });
 
+  it('handTracker xuất 1 nguồn tọa độ lọc 2D chung cho khung xương và HUD, không phụ thuộc Three.js', () => {
+    const tracker = createHand2DTracker();
     const lm = makeHandLandmarks('point', 0.5, 0.5, 0.12);
-    handRenderer.setHandFrame({
+    tracker.setHandFrame({
       hands: [{ handedness: 'Right', landmarks: lm, pose: 'point', palmScale: 0.12 }],
       captureTimestampMs: 100,
       isTwoHandZoom: false,
-      actionLock: 'auto',
       aspectRatio: 16 / 9,
     });
-    handRenderer.update(116, 0.016, undefined, false);
 
-    const telemetry = handRenderer.getTelemetry();
+    const telemetry = tracker.getTelemetry();
     expect(telemetry.count).toBe(1);
     expect(telemetry.hands).toHaveLength(1);
     expect(telemetry.hands[0]?.landmarks).toHaveLength(21);
     expect(telemetry.primaryPointer).toEqual(telemetry.hands[0]?.pointer);
-    expect(telemetry.primaryPointer?.x).toBeCloseTo(telemetry.hands[0]?.landmarks[8]?.x ?? -1, 9);
-    expect(telemetry.primaryPointer?.y).toBeCloseTo(telemetry.hands[0]?.landmarks[8]?.y ?? -1, 9);
-    expect(scene.children.length).toBe(0);
 
-    handRenderer.dispose();
-    expect(handRenderer.getTelemetry().count).toBe(0);
-    expect(handRenderer.getTelemetry().hands).toHaveLength(0);
+    tracker.dispose();
+    expect(tracker.getTelemetry().count).toBe(0);
   });
 
   it('P1-2: createSphereWireframeGeometry giải phóng ngay SphereGeometry tạm (1 lần dispose)', () => {
     const sphereDisposeSpy = vi.spyOn(SphereGeometry.prototype, 'dispose');
-
     const wireGeom = createSphereWireframeGeometry();
     expect(sphereDisposeSpy).toHaveBeenCalledTimes(1);
-    const posAttr = wireGeom.getAttribute('position');
-    expect(posAttr).toBeDefined();
-    expect(posAttr.count).toBeGreaterThan(0);
-
+    expect(wireGeom.getAttribute('position').count).toBeGreaterThan(0);
     wireGeom.dispose();
   });
 
@@ -66,7 +77,6 @@ describe('Khóa hồi quy giải phóng GPU (P1-2), bỏ lưới tay 3D & cấm 
       new URL('../../apps/web/src/features/hand-input/Spike.tsx', import.meta.url),
       'utf8',
     );
-
     expect(appSource).not.toMatch(/addEventListener\(\s*['"]blur['"]/);
     expect(spikeSource).not.toMatch(/addEventListener\(\s*['"]blur['"]/);
     expect(appSource).toContain('document.hidden');

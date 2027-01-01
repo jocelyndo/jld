@@ -14,15 +14,13 @@ import {
 } from '../metrics';
 import {
   computeScaledSize,
-  createGpuSlowGuardState,
   createLandmarker,
-  decideMainRuntimeFailure,
-  evaluateGpuSlowGuard,
+  DEFAULT_DELEGATE_PREFERENCE,
+  DEFAULT_NUM_HANDS,
   extractErrorParts,
   formatDelegateLabel,
   formatErrorDetail,
   HAND_CONNECTIONS,
-  INPUT_SIZE_BALANCED_PX,
   INPUT_SIZE_COMPACT_PX,
   INPUT_SIZE_FAST_PX,
   type DelegatePreference,
@@ -43,7 +41,7 @@ interface StatusInfo {
 }
 
 const CAMERA_IDEAL_WIDTH = 640;
-const CAMERA_IDEAL_HEIGHT = 480;
+const CAMERA_IDEAL_HEIGHT = 360;
 const METRICS_REFRESH_MS = 500;
 const COPY_NOTICE_DURATION_MS = 2500;
 const MAX_TWO_HAND_INTERVAL_MS = 1000;
@@ -154,19 +152,20 @@ export function Spike() {
   const displayHandsBufRef = useRef<MutablePoint2D[][]>([]);
   const displayHandCountRef = useRef<number>(0);
   const lastDrawTimeRef = useRef<number>(0);
-  const autoCpuSessionRef = useRef<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
   const supportsResizeBitmapRef = useRef<boolean>(true);
   const resetMetricsFlagRef = useRef<boolean>(false);
 
   const [mode, setMode] = useState<RunMode>('off');
-  const [maxHands, setMaxHands] = useState<HandCountOption>(2);
-  const [delegatePref, setDelegatePref] = useState<DelegatePreference>('AUTO');
-  const [inputMaxSide, setInputMaxSide] = useState<InputSizeOption>(INPUT_SIZE_COMPACT_PX);
+  const [maxHands, setMaxHands] = useState<HandCountOption>(DEFAULT_NUM_HANDS);
+  const [delegatePref, setDelegatePref] = useState<DelegatePreference>(DEFAULT_DELEGATE_PREFERENCE);
+  const [inputMaxSide, setInputMaxSide] = useState<InputSizeOption>(INPUT_SIZE_FAST_PX);
   const [isSwitching, setIsSwitching] = useState(false);
   const [fallbackReason, setFallbackReason] = useState<string | undefined>(undefined);
   const [copyNotice, setCopyNotice] = useState('');
-  const [metrics, setMetrics] = useState<MetricsSnapshot>(() => createEmptyMetrics('Tắt', 2));
+  const [metrics, setMetrics] = useState<MetricsSnapshot>(() =>
+    createEmptyMetrics('Tắt', DEFAULT_NUM_HANDS),
+  );
   const [status, setStatus] = useState<StatusInfo>({
     tone: 'idle',
     icon: '⏸',
@@ -375,7 +374,6 @@ export function Spike() {
     let supervisor: WorkerSupervisor | undefined;
     let mainHandle: LandmarkerHandle | undefined;
     let mainCpuFallbackUsed = false;
-    const mainGpuGuard = createGpuSlowGuardState();
 
     const alreadyStreaming = isStreamLive(streamRef.current);
     clearOverlay();
@@ -630,7 +628,6 @@ export function Spike() {
           mainCpuFallbackUsed = true;
           recovering = true;
           busy = true;
-          autoCpuSessionRef.current = true;
           try {
             oldHandle?.model.close();
           } catch {
@@ -640,7 +637,7 @@ export function Spike() {
           setStatus({
             tone: 'loading',
             icon: '⏳',
-            text: 'Đang tối ưu sang CPU (WASM SIMD)…',
+            text: 'Lỗi GPU, đang chuyển dự phòng sang CPU (WASM)…',
           });
           void createLandmarker({
             origin: location.origin,
@@ -693,30 +690,12 @@ export function Spike() {
             bitmapMs,
             captureStartedAt,
             hands,
-            formatDelegateLabel(
-              mainHandle.delegate,
-              Boolean(mainHandle.fallbackReason) ||
-                (delegatePref === 'AUTO' && autoCpuSessionRef.current),
-            ),
+            formatDelegateLabel(mainHandle.delegate, Boolean(mainHandle.fallbackReason)),
             actualWidth,
             actualHeight,
           );
-          const decision = evaluateGpuSlowGuard(mainGpuGuard, {
-            delegate: mainHandle.delegate,
-            detectMs: elapsedMs,
-            handCount: hands.length,
-          });
-          if (decision.shouldFallbackToCpu) {
-            recoverMainToCpu(decision.reason ?? 'GPU luồng chính chậm liên tiếp khi có tay');
-          }
         } catch (err: unknown) {
-          const failureAction = mainHandle
-            ? decideMainRuntimeFailure({
-                currentDelegate: mainHandle.delegate,
-                alreadyRecoveredToCpu: mainCpuFallbackUsed,
-              })
-            : 'shutdown-camera';
-          if (failureAction === 'fallback-to-cpu' && mainHandle) {
+          if (mainHandle && mainHandle.delegate === 'GPU' && !mainCpuFallbackUsed) {
             recoverMainToCpu(formatErrorDetail(err));
             return;
           }
@@ -823,15 +802,11 @@ export function Spike() {
         setStatus({ tone: 'loading', icon: '⏳', text: 'Đang tải mô hình MediaPipe…' });
       }
 
-      const initialAutoFallback = delegatePref !== 'CPU' && autoCpuSessionRef.current;
-      const initialPref: DelegatePreference = initialAutoFallback ? 'CPU' : delegatePref;
-
       if (mode === 'worker') {
         const nextSupervisor = createWorkerSupervisor({
           origin: location.origin,
           numHands: maxHands,
-          initialPreference: initialPref,
-          initialAutoFallback,
+          initialPreference: delegatePref,
           spawnWorker: () =>
             new Worker(new URL('./worker.ts', import.meta.url), {
               type: 'module',
@@ -841,12 +816,11 @@ export function Spike() {
               return;
             }
             recovering = true;
-            autoCpuSessionRef.current = true;
             setFallbackReason(reason);
             setStatus({
               tone: 'loading',
               icon: '⏳',
-              text: 'Đang tối ưu sang CPU (WASM SIMD)…',
+              text: 'Lỗi GPU, đang chuyển dự phòng sang CPU (WASM)…',
             });
           },
           onReady: (info) => {
@@ -880,19 +854,16 @@ export function Spike() {
           origin: location.origin,
           isModule: false,
           numHands: maxHands,
-          delegatePreference: initialPref,
+          delegatePreference: delegatePref,
         });
         if (dead) {
           created.model.close();
           return;
         }
         mainHandle = created;
-        mainCpuFallbackUsed = initialAutoFallback || created.delegate === 'CPU';
+        mainCpuFallbackUsed = created.delegate === 'CPU';
         onDetectorReady(
-          formatDelegateLabel(
-            created.delegate,
-            Boolean(created.fallbackReason) || initialAutoFallback,
-          ),
+          formatDelegateLabel(created.delegate, Boolean(created.fallbackReason)),
           created.fallbackReason,
         );
       }
@@ -1017,14 +988,11 @@ export function Spike() {
       >
         <button
           type="button"
-          aria-pressed={delegatePref === 'AUTO'}
-          onClick={() => {
-            autoCpuSessionRef.current = false;
-            setDelegatePref('AUTO');
-          }}
+          aria-pressed={delegatePref === 'GPU'}
+          onClick={() => setDelegatePref('GPU')}
         >
-          <span aria-hidden="true">{delegatePref === 'AUTO' ? '✓ ' : ''}</span>
-          Tự động (GPU)
+          <span aria-hidden="true">{delegatePref === 'GPU' ? '✓ ' : ''}</span>
+          GPU (Mặc định)
         </button>
         <button
           type="button"
@@ -1036,22 +1004,11 @@ export function Spike() {
         </button>
         <button
           type="button"
-          aria-pressed={delegatePref === 'GPU'}
-          onClick={() => {
-            autoCpuSessionRef.current = false;
-            setDelegatePref('GPU');
-          }}
-        >
-          <span aria-hidden="true">{delegatePref === 'GPU' ? '✓ ' : ''}</span>
-          Ép GPU
-        </button>
-        <button
-          type="button"
           aria-pressed={inputMaxSide === INPUT_SIZE_COMPACT_PX}
           onClick={() => setInputMaxSide(INPUT_SIZE_COMPACT_PX)}
         >
           <span aria-hidden="true">{inputMaxSide === INPUT_SIZE_COMPACT_PX ? '✓ ' : ''}</span>
-          192px (Tối ưu)
+          192px
         </button>
         <button
           type="button"
@@ -1059,15 +1016,7 @@ export function Spike() {
           onClick={() => setInputMaxSide(INPUT_SIZE_FAST_PX)}
         >
           <span aria-hidden="true">{inputMaxSide === INPUT_SIZE_FAST_PX ? '✓ ' : ''}</span>
-          256px (Nhanh)
-        </button>
-        <button
-          type="button"
-          aria-pressed={inputMaxSide === INPUT_SIZE_BALANCED_PX}
-          onClick={() => setInputMaxSide(INPUT_SIZE_BALANCED_PX)}
-        >
-          <span aria-hidden="true">{inputMaxSide === INPUT_SIZE_BALANCED_PX ? '✓ ' : ''}</span>
-          384px (Nét)
+          256px (Mặc định)
         </button>
       </div>
 

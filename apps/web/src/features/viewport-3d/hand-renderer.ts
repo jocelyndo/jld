@@ -1,13 +1,6 @@
 // © 2026 JLD. Bảo lưu mọi quyền.
-import type * as THREE from 'three';
 import {
-  createHandLeadState,
   HAND_LANDMARK_COUNT,
-  predictHandLandmarks,
-  resetHandLeadState,
-  updateHandLeadState,
-  type ActionLock,
-  type HandLeadState,
   type HoloGestureKind,
   type MutableVec3,
   type PoseKind,
@@ -15,13 +8,10 @@ import {
 } from '@jld/gesture-engine';
 import {
   assignHandSlots,
-  computeAdaptiveLeadTimeGain,
   SLOT_MATCH_MAX_DIST,
   type HandPalmInput,
   type SlotPalmSnapshot,
 } from './hand-layout';
-
-type HandTheme = 'dark' | 'light';
 
 export interface HandSampleInput {
   readonly handedness: 'Left' | 'Right';
@@ -38,7 +28,6 @@ export interface HandFrameBufferInput {
   readonly hands: readonly HandSampleInput[];
   readonly captureTimestampMs: number;
   readonly isTwoHandZoom: boolean;
-  readonly actionLock: ActionLock;
   readonly gestureKind?: HoloGestureKind;
   readonly aspectRatio?: number;
   readonly lockout?: boolean;
@@ -63,29 +52,22 @@ export interface RenderedHandTelemetry {
   readonly hands: readonly RenderedHand2D[];
 }
 
-export interface Hand3DRenderer {
-  readonly setHandFrame: (input: HandFrameBufferInput | null) => void;
-  readonly setArCameraMode: (active: boolean) => void;
-  readonly setTheme: (theme: HandTheme) => void;
-  readonly hasPendingSample: () => boolean;
-  readonly warmUp: (renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera) => void;
-  readonly update: (
-    nowMs: number,
-    dtSec: number,
-    camera?: THREE.PerspectiveCamera,
-    reducedMotion?: boolean,
-  ) => void;
+export interface Hand2DTracker {
+  readonly setHandFrame: (input: HandFrameBufferInput | null, reducedMotion?: boolean) => void;
   readonly getTelemetry: () => RenderedHandTelemetry;
   readonly dispose: () => void;
 }
 
+// One-Euro phản hồi tức thì + Direct-Snap: khử rung nhẹ lúc đứng yên, 0 kéo đuôi khi vẩy nhanh.
+export const HAND_2D_MIN_CUTOFF_HZ = 3.5;
+export const HAND_2D_BETA = 35.0;
+export const HAND_2D_D_CUTOFF_HZ = 2.0;
+export const HAND_2D_FAST_SNAP_DIST = 0.015;
+export const HAND_2D_FAST_SNAP_SPEED = 0.35;
+export const HAND_2D_RESET_GAP_MS = 220;
+
 const MAX_HANDS = 2;
 const MIN_PALM_SCALE = 0.04;
-
-// Nội suy mũ 144Hz trên mặt phẳng màn hình [0..1]: bám tay thật mượt, Zero-GC trong rAF.
-const XY_DAMPING = 44;
-const MAX_DT_SEC = 0.05;
-
 const WRIST_IDX = 0;
 const THUMB_TIP_IDX = 4;
 const INDEX_TIP_IDX = 8;
@@ -103,16 +85,23 @@ interface MutableRenderedHand2D {
 
 interface HandSlot {
   active: boolean;
-  hasDisplay: boolean;
+  hasSample: boolean;
+  lastTs: number;
   handedness: 'Left' | 'Right';
   pose: PoseKind;
   palmScale: number;
-  interFrameGapMs: number;
-  readonly leadState: HandLeadState;
-  readonly predictedPts: MutableVec3[];
+  palmSpeed: number;
+  readonly filtX: Float64Array;
+  readonly filtY: Float64Array;
+  readonly dxX: Float64Array;
+  readonly dxY: Float64Array;
   readonly displayPts: MutableVec3[];
   readonly pinchBuf: { x: number; y: number };
   readonly outputView: MutableRenderedHand2D;
+}
+
+function smoothingAlpha(cutoffHz: number, dtSec: number): number {
+  return 1 / (1 + 1 / (2 * Math.PI * cutoffHz * dtSec));
 }
 
 function createMutablePts(): MutableVec3[] {
@@ -128,13 +117,16 @@ function createHandSlot(slotIndex: number, defaultHandedness: 'Left' | 'Right'):
   const pointer = { x: 0, y: 0 };
   return {
     active: false,
-    hasDisplay: false,
+    hasSample: false,
+    lastTs: 0,
     handedness: defaultHandedness,
     pose: 'none',
     palmScale: 0.12,
-    interFrameGapMs: 0,
-    leadState: createHandLeadState(),
-    predictedPts: createMutablePts(),
+    palmSpeed: 0,
+    filtX: new Float64Array(HAND_LANDMARK_COUNT),
+    filtY: new Float64Array(HAND_LANDMARK_COUNT),
+    dxX: new Float64Array(HAND_LANDMARK_COUNT),
+    dxY: new Float64Array(HAND_LANDMARK_COUNT),
     displayPts,
     pinchBuf: { x: 0, y: 0 },
     outputView: {
@@ -157,22 +149,16 @@ function palmDistance(hand: HandSampleInput, slot: HandSlot, aspectRatio: number
   }
   const hx = (wrist.x + middle.x) * 0.5;
   const hy = (wrist.y + middle.y) * 0.5;
-  const sx =
-    ((slot.leadState.posX[WRIST_IDX] ?? 0) + (slot.leadState.posX[MIDDLE_MCP_IDX] ?? 0)) * 0.5;
-  const sy =
-    ((slot.leadState.posY[WRIST_IDX] ?? 0) + (slot.leadState.posY[MIDDLE_MCP_IDX] ?? 0)) * 0.5;
-  const safeAspect =
-    Number.isFinite(aspectRatio) && aspectRatio >= 0.1 && aspectRatio <= 10 ? aspectRatio : 1;
-  return Math.hypot(hx - sx, (hy - sy) / safeAspect);
+  const sx = ((slot.filtX[WRIST_IDX] ?? 0) + (slot.filtX[MIDDLE_MCP_IDX] ?? 0)) * 0.5;
+  const sy = ((slot.filtY[WRIST_IDX] ?? 0) + (slot.filtY[MIDDLE_MCP_IDX] ?? 0)) * 0.5;
+  return Math.hypot(hx - sx, (hy - sy) / aspectRatio);
 }
 
 function getSlotPalmSnapshot(slot: HandSlot): SlotPalmSnapshot {
   return {
     active: slot.active,
-    palmX:
-      ((slot.leadState.posX[WRIST_IDX] ?? 0) + (slot.leadState.posX[MIDDLE_MCP_IDX] ?? 0)) * 0.5,
-    palmY:
-      ((slot.leadState.posY[WRIST_IDX] ?? 0) + (slot.leadState.posY[MIDDLE_MCP_IDX] ?? 0)) * 0.5,
+    palmX: ((slot.filtX[WRIST_IDX] ?? 0) + (slot.filtX[MIDDLE_MCP_IDX] ?? 0)) * 0.5,
+    palmY: ((slot.filtY[WRIST_IDX] ?? 0) + (slot.filtY[MIDDLE_MCP_IDX] ?? 0)) * 0.5,
   };
 }
 
@@ -187,27 +173,19 @@ function getHandPalmInput(hand: HandSampleInput): HandPalmInput {
 }
 
 /**
- * Bộ lọc & nội suy 144Hz thống nhất (Single Source of Truth) cho khung xương bàn tay 2D và HUD Overlay.
- * Đã tắt hoàn toàn đường vẽ lưới bàn tay 3D WebGL để triệt tiêu méo trục Z, lệch pha và 0 draw-call thừa;
- * tự giảm/tắt ngoại suy lead khi khoảng cách giữa 2 frame nhận tay thực > 60 ms.
+ * Bộ theo dõi tay 2D Zero-Tail & Zero-GC (0 Three.js, 0 Lead Predictor):
+ * - Giữ yên tay: One-Euro lọc rung micro-jitter mượt.
+ * - Di chuyển nhanh (`>= 0.015` hoặc `>= 0.35 minSide/s`): bám trực tiếp 100% tọa độ mới nhất (0 đuôi trễ).
  */
-export function createHand3DRenderer(
-  _scene: THREE.Scene,
-  _initialTheme: HandTheme,
-): Hand3DRenderer {
+export function createHand2DTracker(): Hand2DTracker {
   const slots: readonly [HandSlot, HandSlot] = [
     createHandSlot(0, 'Left'),
     createHandSlot(1, 'Right'),
   ];
-
+  const palmInputs: HandPalmInput[] = [];
   const pinchList: ScreenPoint[] = [];
   const handList: RenderedHand2D[] = [];
   const primaryPointerBuf = { x: 0, y: 0 };
-
-  let isTwoHandZoom = false;
-  let currentAspectRatio = 1;
-  let primarySlotIndex = 0;
-  let pendingSample = false;
 
   const telemetry = {
     count: 0,
@@ -220,18 +198,20 @@ export function createHand3DRenderer(
 
   const resetSlot = (slot: HandSlot): void => {
     slot.active = false;
-    slot.hasDisplay = false;
+    slot.hasSample = false;
+    slot.lastTs = 0;
     slot.pose = 'none';
-    slot.interFrameGapMs = 0;
+    slot.palmSpeed = 0;
+    slot.filtX.fill(0);
+    slot.filtY.fill(0);
+    slot.dxX.fill(0);
+    slot.dxY.fill(0);
     slot.outputView.pinchCenter = null;
-    resetHandLeadState(slot.leadState);
   };
 
-  const clearSlots = (): void => {
+  const clearAll = (): void => {
     resetSlot(slots[0]);
     resetSlot(slots[1]);
-    isTwoHandZoom = false;
-    pendingSample = false;
     pinchList.length = 0;
     handList.length = 0;
     telemetry.count = 0;
@@ -241,14 +221,13 @@ export function createHand3DRenderer(
   };
 
   return {
-    setHandFrame(input: HandFrameBufferInput | null): void {
+    setHandFrame(input: HandFrameBufferInput | null, reducedMotion = false): void {
       if (!input || input.hands.length === 0) {
-        clearSlots();
+        clearAll();
         return;
       }
 
-      isTwoHandZoom = input.isTwoHandZoom;
-      currentAspectRatio =
+      const safeAspect =
         input.aspectRatio !== undefined &&
         Number.isFinite(input.aspectRatio) &&
         input.aspectRatio >= 0.1 &&
@@ -257,17 +236,17 @@ export function createHand3DRenderer(
           : 1;
 
       const count = Math.min(MAX_HANDS, input.hands.length);
-      const handPalms: HandPalmInput[] = [];
+      palmInputs.length = 0;
       for (let i = 0; i < count; i += 1) {
         const hand = input.hands[i];
         if (hand) {
-          handPalms.push(getHandPalmInput(hand));
+          palmInputs.push(getHandPalmInput(hand));
         }
       }
       const assigned = assignHandSlots(
-        handPalms,
+        palmInputs,
         [getSlotPalmSnapshot(slots[0]), getSlotPalmSnapshot(slots[1])],
-        currentAspectRatio,
+        safeAspect,
       );
 
       const used0 = assigned[0] === 0 || assigned[1] === 0;
@@ -279,7 +258,9 @@ export function createHand3DRenderer(
         resetSlot(slots[1]);
       }
 
-      primarySlotIndex = assigned[0] >= 0 ? assigned[0] : 0;
+      const primarySlotIndex = assigned[0] >= 0 ? assigned[0] : 0;
+      const nowMs = input.captureTimestampMs;
+
       for (let i = 0; i < count; i += 1) {
         const hand = input.hands[i];
         const slotIdx = assigned[i];
@@ -290,122 +271,105 @@ export function createHand3DRenderer(
         if (!slot) {
           continue;
         }
-        if (slot.active && palmDistance(hand, slot, currentAspectRatio) >= SLOT_MATCH_MAX_DIST) {
-          slot.hasDisplay = false;
-          slot.interFrameGapMs = 0;
-          resetHandLeadState(slot.leadState);
+        if (hand.landmarks.length < HAND_LANDMARK_COUNT) {
+          continue;
         }
-        const prevHasSample = slot.leadState.hasSample;
-        const prevCaptureTs = slot.leadState.captureTs;
+        if (slot.active && palmDistance(hand, slot, safeAspect) >= SLOT_MATCH_MAX_DIST) {
+          resetSlot(slot);
+        }
+
+        const dtMs = slot.hasSample ? nowMs - slot.lastTs : 0;
+        const resetFilter =
+          reducedMotion || !slot.hasSample || dtMs <= 0 || dtMs > HAND_2D_RESET_GAP_MS;
+        const dtSec = dtMs > 0 ? dtMs / 1000 : 0;
+
+        let maxSpeed = 0;
+        for (let j = 0; j < HAND_LANDMARK_COUNT; j += 1) {
+          const pt = hand.landmarks[j];
+          const disp = slot.displayPts[j];
+          if (!pt || !disp) {
+            continue;
+          }
+          if (resetFilter) {
+            slot.filtX[j] = pt.x;
+            slot.filtY[j] = pt.y;
+            slot.dxX[j] = 0;
+            slot.dxY[j] = 0;
+            disp.x = pt.x;
+            disp.y = pt.y;
+            disp.z = pt.z;
+            continue;
+          }
+          const prevX = slot.filtX[j] ?? pt.x;
+          const prevY = slot.filtY[j] ?? pt.y;
+          const dx = pt.x - prevX;
+          const dy = pt.y - prevY;
+          const dispIso = Math.hypot(dx, dy / safeAspect);
+          const speed = dtSec > 0 ? dispIso / dtSec : 0;
+          if (speed > maxSpeed) {
+            maxSpeed = speed;
+          }
+
+          if (dispIso >= HAND_2D_FAST_SNAP_DIST || speed >= HAND_2D_FAST_SNAP_SPEED) {
+            slot.filtX[j] = pt.x;
+            slot.filtY[j] = pt.y;
+            slot.dxX[j] = 0;
+            slot.dxY[j] = 0;
+            disp.x = pt.x;
+            disp.y = pt.y;
+            disp.z = pt.z;
+          } else {
+            const dAlpha = smoothingAlpha(HAND_2D_D_CUTOFF_HZ, dtSec);
+            const rawVx = dx / dtSec;
+            const rawVy = dy / dtSec;
+            const vx = (slot.dxX[j] ?? 0) + dAlpha * (rawVx - (slot.dxX[j] ?? 0));
+            const vy = (slot.dxY[j] ?? 0) + dAlpha * (rawVy - (slot.dxY[j] ?? 0));
+            const ax = smoothingAlpha(HAND_2D_MIN_CUTOFF_HZ + HAND_2D_BETA * Math.abs(vx), dtSec);
+            const ay = smoothingAlpha(
+              HAND_2D_MIN_CUTOFF_HZ + (HAND_2D_BETA / safeAspect) * Math.abs(vy),
+              dtSec,
+            );
+            const fx = prevX + ax * dx;
+            const fy = prevY + ay * dy;
+            slot.filtX[j] = fx;
+            slot.filtY[j] = fy;
+            slot.dxX[j] = vx;
+            slot.dxY[j] = vy;
+            disp.x = fx;
+            disp.y = fy;
+            disp.z = pt.z;
+          }
+        }
+
         slot.active = true;
+        slot.hasSample = true;
+        slot.lastTs = nowMs;
         slot.handedness = hand.handedness;
         slot.pose = hand.pose;
         slot.palmScale = Math.max(MIN_PALM_SCALE, hand.palmScale);
-        const accepted = updateHandLeadState(
-          slot.leadState,
-          hand.landmarks,
-          input.captureTimestampMs,
-          { aspectRatio: currentAspectRatio },
-        );
-        if (accepted && prevHasSample && input.captureTimestampMs > prevCaptureTs) {
-          slot.interFrameGapMs = input.captureTimestampMs - prevCaptureTs;
-        } else if (!prevHasSample) {
-          slot.interFrameGapMs = 0;
-        }
-      }
-      pendingSample = true;
-    },
-
-    setArCameraMode(_active: boolean): void {
-      // Khung xương 2D hiển thị đồng nhất trên cả AR Tách nền và AR Camera.
-    },
-
-    setTheme(_nextTheme: HandTheme): void {
-      // Màu tương phản Sáng/Tối được xử lý trực tiếp trên lớp 2D Canvas Overlay.
-    },
-
-    hasPendingSample(): boolean {
-      return pendingSample;
-    },
-
-    warmUp(_renderer: THREE.WebGLRenderer, _camera: THREE.PerspectiveCamera): void {
-      // Không khởi tạo mesh tay 3D WebGL nên không cần pre-warm shader bàn tay.
-    },
-
-    update(
-      nowMs: number,
-      dtSec: number,
-      _camera?: THREE.PerspectiveCamera,
-      reducedMotion = false,
-    ): void {
-      pendingSample = false;
-
-      if (!slots[0].active && !slots[1].active) {
-        pinchList.length = 0;
-        handList.length = 0;
-        telemetry.count = 0;
-        telemetry.primarySpeed = 0;
-        telemetry.primaryPose = 'none';
-        telemetry.primaryPointer = null;
-        return;
+        slot.palmSpeed = maxSpeed;
       }
 
-      const safeDt = Math.min(MAX_DT_SEC, Math.max(0.001, dtSec));
-      const xyAlpha = reducedMotion ? 1 : 1 - Math.exp(-XY_DAMPING * safeDt);
-
-      let activeCount = 0;
       pinchList.length = 0;
       handList.length = 0;
       telemetry.primaryPointer = null;
       telemetry.primarySpeed = 0;
       telemetry.primaryPose = 'none';
+      let activeCount = 0;
 
       for (let sIdx = 0; sIdx < MAX_HANDS; sIdx += 1) {
         const slot = slots[sIdx];
         if (!slot || !slot.active) {
           continue;
         }
-        const sampleAgeMs = Math.max(0, nowMs - slot.leadState.captureTs);
-        const effectiveTimeGain = reducedMotion
-          ? 0
-          : computeAdaptiveLeadTimeGain(slot.interFrameGapMs, sampleAgeMs);
-
-        const predictedCount = predictHandLandmarks(slot.leadState, nowMs, slot.predictedPts, {
-          aspectRatio: currentAspectRatio,
-          timeGain: effectiveTimeGain,
-        });
-        if (predictedCount < HAND_LANDMARK_COUNT) {
-          continue;
-        }
-
         activeCount += 1;
-
-        for (let j = 0; j < HAND_LANDMARK_COUNT; j += 1) {
-          const pred = slot.predictedPts[j];
-          const disp = slot.displayPts[j];
-          if (!pred || !disp) {
-            continue;
-          }
-          if (!slot.hasDisplay || reducedMotion) {
-            disp.x = pred.x;
-            disp.y = pred.y;
-            disp.z = pred.z;
-          } else {
-            disp.x += (pred.x - disp.x) * xyAlpha;
-            disp.y += (pred.y - disp.y) * xyAlpha;
-            disp.z = pred.z;
-          }
-        }
-        slot.hasDisplay = true;
-
         const wristDisp = slot.displayPts[WRIST_IDX];
         const thumbDisp = slot.displayPts[THUMB_TIP_IDX];
         const indexDisp = slot.displayPts[INDEX_TIP_IDX];
         if (!wristDisp) {
           continue;
         }
-
-        const isPinching = slot.pose === 'pinch' || isTwoHandZoom;
+        const isPinching = slot.pose === 'pinch' || input.isTwoHandZoom;
         if (slot.pose === 'pinch' && thumbDisp && indexDisp) {
           slot.pinchBuf.x = (thumbDisp.x + indexDisp.x) * 0.5;
           slot.pinchBuf.y = (thumbDisp.y + indexDisp.y) * 0.5;
@@ -431,7 +395,7 @@ export function createHand3DRenderer(
         handList.push(slot.outputView);
 
         if (isPrimary) {
-          telemetry.primarySpeed = slot.leadState.handSpeed;
+          telemetry.primarySpeed = slot.palmSpeed;
           telemetry.primaryPose = slot.pose;
           primaryPointerBuf.x = ptrX;
           primaryPointerBuf.y = ptrY;
@@ -447,7 +411,7 @@ export function createHand3DRenderer(
     },
 
     dispose(): void {
-      clearSlots();
+      clearAll();
     },
   };
 }
